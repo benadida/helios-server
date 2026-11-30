@@ -312,8 +312,15 @@ class Election(HeliosModel):
     """
     Because Django doesn't let us override properties in a Pythonic way... doing the brute-force thing.
     """
+    # questions must be a list of question objects, each with a list of answer_urls
+    if not isinstance(questions, list):
+      return False
+
     # verify all the answer_urls
     for q in questions:
+      if not isinstance(q, dict) or not isinstance(q.get('answer_urls'), list):
+        return False
+
       for answer_url in q['answer_urls']:
         if not answer_url or answer_url == "":
           continue
