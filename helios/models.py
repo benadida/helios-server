@@ -862,6 +862,10 @@ class VoterFile(models.Model):
       if voter_type == "password" and not validate_email(voter_email):
         raise Exception("invalid voter email '%s' for voter id '%s'" % (voter_email, voter_id))
 
+      # a Google voter's ID is the address they log in with and get emailed at
+      if voter_type == "google" and not validate_email(voter_id):
+        raise Exception("invalid Google voter id '%s', it must be the email address of the voter's Google account" % voter_id)
+
       # same thing for voter display name.
       voter_name = voter_email
       if len(voter_fields) > 3:

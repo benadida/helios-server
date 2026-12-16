@@ -228,6 +228,17 @@ class ElectionModelTests(TestCase):
         self.assertEqual(models.VoterFile.objects.get(id=vf.id).num_voters, 2)
         self.assertEqual(vf.num_skipped, 2)
 
+    def test_voters_file_google_id_must_be_email(self):
+        # a Google voter whose ID isn't an email address can't log in or be emailed
+        for voter_id in ['someuser', '<someuser>', '']:
+            with self.subTest(voter_id=voter_id):
+                vf = models.VoterFile(election=self.election, voter_file_content='google,%s\n' % voter_id)
+                with self.assertRaisesMessage(Exception, "invalid Google voter id '%s'" % voter_id):
+                    list(vf.itervoters())
+
+        vf = models.VoterFile(election=self.election, voter_file_content='google, some.user+vote@example.com\ngithub,someuser\n')
+        self.assertEqual([v['voter_id'] for v in vf.itervoters()], ['some.user+vote@example.com', 'someuser'])
+
     def test_voter_file_process_task_skips_processed_file(self):
         # a requeued task must not reprocess the file and reset its counts to zero
         vf = models.VoterFile.objects.create(election=self.election, voter_file_content='password,v1,v1@example.com,Voter One\n')
@@ -1168,6 +1179,15 @@ class ElectionBlackboxTests(WebTest):
         self.client.get("/helios/elections/%s/voters/upload" % self.election.uuid)
         response = self._upload_voters(b"password,v1,v1@example.com,Voter\x00 One\n")
         self.assertContains(response, "first few rows of this file")
+
+    def test_upload_google_voter_without_email(self):
+        # the admin sees the problem at upload instead of getting voters who can't vote
+        self.setup_login(from_scratch=True)
+        self.client.get("/helios/elections/%s/voters/upload" % self.election.uuid)
+        response = self._upload_voters(b"google,voter@example.com\ngoogle,<someuser>\n")
+        self.assertContains(response, "HOLD ON")
+        self.assertContains(response, "must be the email address of the voter&#x27;s Google account")
+        self.assertNotContains(response, 'name="confirm_p"')
 
     def test_confirm_voter_upload_twice(self):
         # a double click or a resubmit confirms with no pending file in the session
