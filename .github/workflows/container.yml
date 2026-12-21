@@ -29,7 +29,7 @@ permissions:
   contents: read
 
 env:
-  TRIVY_IMAGE: aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa
+  TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
   # local tag of the image under test
   SCAN_TAG: helios-server:scan
 
@@ -66,6 +66,8 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           tags: ${{ env.SCAN_TAG }}
           load: true
+          # always the current python:3.13-slim, so Debian fixes arrive with the next build
+          pull: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -121,6 +123,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           tags: ${{ steps.meta.outputs.tags }}
           push: true
+          pull: true
           cache-from: type=gha
 
   rescan:

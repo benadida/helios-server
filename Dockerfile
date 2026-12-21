@@ -1,10 +1,13 @@
 # Container image for Fly.io (also works for any Docker host).
 # Heroku keeps using the Procfile and buildpacks and ignores this file.
 
-FROM python:3.13-slim
+# Two stages: the build stage has the compiler and headers for python-ldap, the published
+# image only the virtualenv and the runtime libraries. That keeps gcc, the -dev packages
+# and linux-libc-dev (kernel headers, a frequent source of CVE findings) out of the image.
 
-# python-ldap is built from source: it needs the LDAP/SASL headers and a compiler.
-# The -dev packages also pull in the runtime libraries.
+FROM python:3.13-slim AS build
+
+# python-ldap is built from source: it needs the LDAP/SASL headers and a compiler
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
     libldap2-dev \
@@ -15,11 +18,25 @@ COPY --from=ghcr.io/astral-sh/uv:0.11.32 /uv /bin/uv
 
 WORKDIR /app
 
-# install dependencies first so code changes don't invalidate this layer
 # optional extras, e.g. --build-arg UV_EXTRAS="--extra saml" for SAML login
 ARG UV_EXTRAS=""
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project $UV_EXTRAS
+# copy instead of hardlinking from the uv cache, which stays behind in this stage
+RUN UV_LINK_MODE=copy uv sync --frozen --no-dev --no-install-project $UV_EXTRAS
+
+
+FROM python:3.13-slim
+
+# runtime libraries of python-ldap; upgrade picks up Debian security fixes newer than
+# the base image
+RUN apt-get update && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends libldap2 libsasl2-2 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# the virtualenv only: dependencies change less often than the code below
+COPY --from=build /app/.venv /app/.venv
 
 COPY . .
 
