@@ -4897,12 +4897,13 @@ class LegacyClosedElectionProtectionTests(WebTest):
         self.assertContains(cv_resp, 'castvote_content')
 
     def test_recently_closed_election_within_window_keeps_both_public(self):
-        self.election.voting_ended_at = datetime.datetime.utcnow() - datetime.timedelta(days=10)
+        # Voting ended 4 days ago and results were released 1 day ago (within the 5-day window),
+        # so the 5-day post-release audit window runs from result_released_at (until day 6).
+        self.election.voting_ended_at = datetime.datetime.utcnow() - datetime.timedelta(days=4)
         self.election.result = [[1, 0]]
-        self.election.result_released_at = datetime.datetime.utcnow() - datetime.timedelta(days=3)
+        self.election.result_released_at = datetime.datetime.utcnow() - datetime.timedelta(days=1)
         self.election.save()
 
-        # result_released_at takes precedence over older voting_ended_at
         self.assertTrue(self.election.ballot_ciphertexts_public()[0])
         self.assertTrue(self.election.voter_identities_public()[0])
 
@@ -5169,6 +5170,90 @@ class LegacyClosedElectionProtectionTests(WebTest):
         self.assertStatusCode(tally_recent_resp, 302)
         self.election.refresh_from_db()
         self.assertEqual(self.election.tallying_started_at, recent_tally_start)
+
+        # H1: Releasing results on a long-closed tallied election must NOT reopen either gate
+        self.election.voting_ended_at = datetime.datetime.utcnow() - datetime.timedelta(days=365)
+        self.election.tallying_started_at = datetime.datetime.utcnow() - datetime.timedelta(days=365)
+        self.election.result = [[1, 0]]
+        self.election.result_released_at = None
+        self.election.save()
+        self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+        self.assertFalse(self.election.voter_identities_public()[0])
+
+        late_release_resp = self.client.post(
+            f"/helios/elections/{self.election.uuid}/release_result",
+            {'csrf_token': csrf},
+        )
+        self.assertStatusCode(late_release_resp, 302)
+        self.election.refresh_from_db()
+        self.assertIsNotNone(self.election.result_released_at)
+        # Gates remain strictly closed even after the late release
+        self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+        self.assertFalse(self.election.voter_identities_public()[0])
+        self.assertStatusCode(
+            self.client.get(f"/helios/elections/{self.election.uuid}/ballots/{self.voter_a.uuid}/last"),
+            403,
+        )
+
+        # M1: /extend is blocked even INSIDE the 5-day grace window once voting has stopped
+        self.election.voting_ended_at = None
+        self.election.tallying_started_at = None
+        self.election.result = None
+        self.election.result_released_at = None
+        self.election.voting_ends_at = datetime.datetime.utcnow() - datetime.timedelta(days=4, hours=23)
+        self.election.save()
+        self.assertTrue(self.election.ballot_ciphertexts_public()[0])
+        extend_grace_resp = self.client.post(
+            f"/helios/elections/{self.election.uuid}/extend",
+            {'csrf_token': csrf, 'voting_extended_until': tomorrow},
+        )
+        self.assertStatusCode(extend_grace_resp, 403)
+        self.election.refresh_from_db()
+        self.assertIsNone(self.election.voting_extended_until)
+
+        # L2: Starting tally inside the grace window does not reset earliest closure timestamp
+        self.election.tallying_started_at = datetime.datetime.utcnow()
+        self.election.save()
+        # With voting_ends_at 4d23h ago and cutoff 5d, effective closed_at is still voting_ends_at (not now)
+        now = datetime.datetime.utcnow()
+        self.assertEqual(self.election._legacy_closed_at(now, 5), self.election.voting_ends_at)
+
+        # M2: /voters/upload is blocked past cutoff on a closed-by-schedule untallied election
+        self.election.tallying_started_at = None
+        self.election.voting_ends_at = datetime.datetime.utcnow() - datetime.timedelta(days=10)
+        self.election.save()
+        upload_get = self.client.get(f"/helios/elections/{self.election.uuid}/voters/upload")
+        self.assertStatusCode(upload_get, 403)
+
+        # L1: /log/download-csv redacts deleted voter identities once identities are withheld
+        self.election.append_log("Voter password/alice@example.com and their vote were removed after election was frozen")
+        log_resp = self.client.get(f"/helios/elections/{self.election.uuid}/log/download-csv")
+        self.assertStatusCode(log_resp, 200)
+        log_csv = log_resp.content.decode('utf-8')
+        self.assertNotIn('alice@example.com', log_csv)
+        self.assertIn('Voter [redacted] and their vote were removed', log_csv)
+
+        # L4: Bulk /voters/email preview does not leak first voter's voter_type
+        bulk_email_resp = self.client.get(f"/helios/elections/{self.election.uuid}/voters/email")
+        self.assertStatusCode(bulk_email_resp, 200)
+        self.assertNotIn('Your voter ID: <VOTER_LOGIN_ID>', bulk_email_resp.content.decode('utf-8'))
+
+        # M3: Site-admin /helios/stats/user-search omits closed legacy elections from elections_as_voter
+        self.admin.admin_p = True
+        self.admin.save()
+        models.Voter.objects.create(
+            uuid=str(uuid.uuid4()),
+            election=self.election,
+            user=self.admin,
+            voter_login_id=self.admin.user_id,
+            voter_name=self.admin.name,
+            voter_email=self.admin.user_id,
+        )
+        stats_resp = self.client.get(f"/helios/stats/user-search?q={self.admin.user_id}")
+        self.assertStatusCode(stats_resp, 200)
+        self.assertEqual(len(stats_resp.context['users_with_elections']), 1)
+        voter_election_uuids = [e.uuid for e in stats_resp.context['users_with_elections'][0]['elections_as_voter']]
+        self.assertNotIn(self.election.uuid, voter_election_uuids)
 
     def test_unfrozen_draft_with_stale_voting_ends_at_is_not_gated(self):
         # M2: An unfrozen draft with a past scheduled end date must not hide voters from the admin

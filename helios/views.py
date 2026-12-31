@@ -9,6 +9,7 @@ import base64
 import datetime
 import logging
 import os
+import re
 import uuid
 from urllib.parse import urlencode
 
@@ -278,6 +279,7 @@ def one_election_extend(request, election):
   if (
       election.tallying_started_at
       or election.encrypted_tally
+      or (election.is_legacy_crypto() and election.frozen_at and election.voting_has_stopped())
       or not election.ballot_ciphertexts_public()[0]
       or not election.voter_identities_public()[0]
   ):
@@ -1604,6 +1606,10 @@ def voters_list_pretty(request, election):
 
   # Check if voter modifications (uploads, deletions) are allowed
   can_modify_voters, modify_voters_disabled_reason = election.can_modify_voters()
+  ciphertexts_public, ciphertexts_reason = election.ballot_ciphertexts_public()
+  if can_modify_voters and (not identities_public or not ciphertexts_public):
+    can_modify_voters = False
+    modify_voters_disabled_reason = "Election has closed"
 
   return render_template(request, 'voters_list',
                          {'election': election, 'voters_page': voters_page,
@@ -1735,11 +1741,16 @@ def election_log_download_csv(request, election):
   # Write header row
   writer.writerow(['Timestamp', 'Event'])
 
+  identities_public, _ = election.voter_identities_public()
+
   # Write log entries
   for log in logs:
+    event_text = log.log
+    if not identities_public and event_text.startswith('Voter '):
+      event_text = re.sub(r'^Voter \S+ ', 'Voter [redacted] ', event_text)
     writer.writerow([
       log.at.strftime('%Y-%m-%d %H:%M:%S') if log.at else '',
-      log.log
+      event_text
     ])
 
   return response
@@ -1789,9 +1800,9 @@ def voters_upload(request, election):
   voter_type, voter_id, optional_additional_params (e.g. email, name)
   """
 
-  # don't allow voter upload when election is tallied
+  # don't allow voter upload when election is tallied or closed past privacy cutoff
   can_upload, reason = election.can_modify_voters()
-  if not can_upload:
+  if not can_upload or not election.voter_identities_public()[0] or not election.ballot_ciphertexts_public()[0]:
     raise PermissionDenied()
 
   if request.method == "GET":
@@ -1868,10 +1879,10 @@ def voters_email(request, election):
   if not template in [t[0] for t in TEMPLATES]:
     raise Exception("bad template")
 
+  identities_public, identities_reason = election.voter_identities_public()
   voter_id = request.GET.get('voter_id', None) or request.POST.get('voter_id', None)
 
   if voter_id:
-    identities_public, identities_reason = election.voter_identities_public()
     if not identities_public:
       return HttpResponseForbidden(identities_reason)
     voter = Voter.get_by_election_and_voter_id(election, voter_id)
@@ -1884,7 +1895,7 @@ def voters_email(request, election):
   election_vote_url = get_election_govote_url(election)
 
   # the preview shows how a voter logs in; the election may have no voters yet
-  sample_voter = voter or election.voter_set.first()
+  sample_voter = voter or (election.voter_set.first() if identities_public else None)
 
   default_subject = render_text_template('email/%s_subject.txt' % template, {
       'custom_subject': "<SUBJECT>"

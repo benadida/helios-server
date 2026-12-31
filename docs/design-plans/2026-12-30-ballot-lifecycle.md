@@ -26,13 +26,10 @@ Both gates apply **only** when:
 - The election uses a legacy integer-group datatype (`legacy/Election` or `2011/01/Election`; `2026/*` EC elections are unaffected).
 - The election is frozen (`frozen_at` is set) and closed for at least the configured number of days.
 
-Closure timestamp priority (`Election._legacy_closed_at`):
-1. `result_released_at` (gives voters the full 5-day verification window after results go live, even if trustee decryption took weeks).
-2. `tallies_combined_at`, `tallying_finished_at`, `tallying_started_at`, or `voting_ended_at`.
-3. Past `voting_extended_until` or `voting_ends_at`.
-4. `created_at` if `encrypted_tally` exists without any timestamp above.
-
-`archived_at` is ignored: it is a reversible admin toggle that does not close voting.
+Closure timestamp (`Election._legacy_closed_at`) is strictly monotonic:
+- Takes the earliest closure evidence among `tallying_started_at`, `voting_ended_at`, `tallies_combined_at`, `tallying_finished_at`, `result_released_at`, passed `voting_extended_until` / `voting_ends_at`, or `created_at` (if `encrypted_tally` exists without timestamps).
+- Honours `result_released_at` only if results were released before the cutoff window elapsed from that earliest closure timestamp, so an expired gate can never be reopened by a late release.
+- Ignores `archived_at` (a reversible admin toggle that does not close voting).
 
 ### What Is Withheld (All Users, Including Admins)
 
@@ -45,11 +42,12 @@ Closure timestamp priority (`Election._legacy_closed_at`):
   - `/voters/` and `/voters/<voter_uuid>` (for both `legacy/Voter` and `2011/01/Voter`) emit only `election_uuid`, `uuid`, and `alias` (if present), dropping `name`, `voter_id_hash`, and `voter_type`.
   - `/voters/list` and `/voters/download-csv` omit `Actions`, `Login`, `Email Address`, `Name`, login icons, and `Vote Cast At` (CSV); sort by `alias` or `uuid` (never login ID); and restrict `?q=` search to `alias` and `vote_hash`.
   - `/v/<vote_tinyhash>` and `/vh/<vote_hash>` show `alias` or `voter.uuid` instead of `voter.name`.
+  - `/log/download-csv` redacts `Voter <type>/<id>` entries; `/helios/stats/user-search` omits closed legacy elections from `elections_as_voter`; bulk `/voters/email` omits the sample voter's `voter_type`.
 - **Admin bypasses closed:**
-  - Re-POSTing `/release_result` returns `403` once `result_released_at` is set (preventing clock resets).
+  - Re-POSTing `/release_result` returns `403` once `result_released_at` is set, and a late first release on an already-expired election does not reopen the gates.
   - `/compute_tally` returns `403` once results are released or either cutoff has passed, and preserves an existing `tallying_started_at` instead of resetting it.
-  - `/voters/email?voter_id=...` returns `403` once identities are withheld (preventing a login/name oracle); bulk email is unaffected.
-  - `/extend` and `/voters/<uuid>/delete` return `403` once closed past cutoff.
+  - `/extend` returns `403` once a frozen legacy election has stopped voting (preventing clock resets inside or past the grace window).
+  - `/voters/email?voter_id=...`, `/voters/upload`, and `/voters/<uuid>/delete` return `403` once closed past cutoff.
 
 ### Effect on Hashes & Verification
 
