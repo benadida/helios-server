@@ -1110,6 +1110,7 @@ class WebTest(django_webtest.WebTest):
 ## overall operation of the system
 ##
 
+@override_settings(HELIOS_DEFAULT_ELECTION_DATATYPE='legacy/Election')
 class ElectionBlackboxTests(WebTest):
     fixtures = ['users.json', 'election.json']
     allow_database_queries = True
@@ -5303,9 +5304,10 @@ class LegacyClosedElectionProtectionTests(WebTest):
 
     def test_2011_01_election_http_redaction(self):
         # L4: HTTP-level check for 2011/01/Election voter redaction
-        self.election.datatype = '2011/01/Election'
-        self.election.result_released_at = datetime.datetime.utcnow() - datetime.timedelta(days=10)
-        self.election.save()
+        models.Election.objects.filter(pk=self.election.pk).update(
+            datatype='2011/01/Election',
+            result_released_at=datetime.datetime.utcnow() - datetime.timedelta(days=10),
+        )
 
         voters_resp = self.client.get(f"/helios/elections/{self.election.uuid}/voters/")
         self.assertStatusCode(voters_resp, 200)

@@ -25,6 +25,10 @@ class Election(LegacyObject):
         'voting_ends_at': 'core/Timestamp',
         'frozen_at': 'core/Timestamp'
         }
+    STORED_FIELDS = {
+        'private_key': 'legacy/EGSecretKey',
+        'encrypted_tally': 'legacy/Tally',
+        }
 
 class EncryptedAnswer(LegacyObject):
     WRAPPED_OBJ_CLASS = homomorphic.EncryptedAnswer
@@ -54,6 +58,10 @@ class EncryptedVote(LegacyObject):
         'answers' : arrayOf('legacy/EncryptedAnswer')
         }
 
+    def loadDataFromDict(self, d):
+        super(EncryptedVote, self).loadDataFromDict(d)
+        self.wrapped_obj.datatype = 'legacy/EncryptedVote'
+
     def includeRandomness(self):
         return self.instantiate(self.wrapped_obj, datatype='legacy/EncryptedVoteWithRandomness')
 
@@ -73,6 +81,10 @@ class Voter(LegacyObject):
 
     ALIASED_VOTER_FIELDS = ['election_uuid', 'uuid', 'alias']
     REDACTED_VOTER_FIELDS = ['election_uuid', 'uuid']
+
+    STORED_FIELDS = {
+        'vote': 'legacy/EncryptedVote',
+        }
 
     def toDict(self, complete=False):
         """
@@ -108,6 +120,9 @@ class Trustee(LegacyObject):
         'pok': 'legacy/DLogProof',
         'decryption_factors': arrayOf(arrayOf('core/BigInteger')),
         'decryption_proofs' : arrayOf(arrayOf('legacy/EGZKProof'))}
+    STORED_FIELDS = {
+        'secret_key': 'legacy/EGSecretKey',
+        }
 
 class EGParams(LegacyObject):
     WRAPPED_OBJ_CLASS = crypto_elgamal.Cryptosystem
@@ -200,6 +215,10 @@ class Tally(LegacyObject):
     FIELDS = ['tally', 'num_tallied']
     STRUCTURED_FIELDS = {
         'tally': arrayOf(arrayOf('legacy/EGCiphertext'))}
+
+    def loadDataFromDict(self, d):
+        super(Tally, self).loadDataFromDict(d)
+        self.wrapped_obj.datatype = 'legacy/Tally'
 
 class Eligibility(ListObject, LegacyObject):
     WRAPPED_OBJ = list

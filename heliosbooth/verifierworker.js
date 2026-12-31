@@ -17,6 +17,12 @@ importScripts("js/jscrypto/jsbn.js",
 	      "js/jscrypto/helios.js",
 	      "verifier.js");
 
+try {
+    importScripts("js/ec-crypto.js");
+} catch (e) {
+    // Legacy integer-group elections work without BigInt / ec-crypto.js.
+}
+
 var console = {
     'log' : function(msg) {
 	self.postMessage({'type':'log','msg':msg});

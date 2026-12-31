@@ -3,6 +3,9 @@
 <script language="javascript">
 
 var PUBLIC_KEY, PROOF;
+var ELECTION_CURVE = {% if election.is_ec %}"{{ election.curve }}"{% else %}null{% endif %};
+var ELECTION_UUID = "{{ election.uuid }}";
+var TRUSTEE_UUID = "{{ trustee.uuid }}";
 
 function clear_keys() {
     $('#sk_download').hide();
@@ -20,7 +23,11 @@ function show_key_reuse() {
 SECRET_KEY = null;
 
 function reuse_key(secret_key_text) {
-    SECRET_KEY = ElGamal.SecretKey.fromJSONObject(jQuery.secureEvalJSON(secret_key_text));
+    if (ELECTION_CURVE) {
+        SECRET_KEY = HELIOS_EC.ECSecretKey.fromJSONObject(jQuery.secureEvalJSON(secret_key_text), ELECTION_CURVE);
+    } else {
+        SECRET_KEY = ElGamal.SecretKey.fromJSONObject(jQuery.secureEvalJSON(secret_key_text));
+    }
 
     $('#reuse').hide();
     setup_public_key_and_proof();
@@ -50,7 +57,11 @@ function generate_keypair() {
     $('#buttons').hide();
     
     try {
-        SECRET_KEY = ELGAMAL_PARAMS.generate();
+        if (ELECTION_CURVE) {
+            SECRET_KEY = HELIOS_EC.ECSecretKey.generate(ELECTION_CURVE);
+        } else {
+            SECRET_KEY = ELGAMAL_PARAMS.generate();
+        }
     } catch (e) {
         alert(e);
     }
@@ -60,12 +71,21 @@ function generate_keypair() {
 
 function setup_public_key_and_proof() {    
     // generate PoK of secret key
-    PROOF = SECRET_KEY.proveKnowledge(ElGamal.fiatshamir_dlog_challenge_generator);
-    PUBLIC_KEY = SECRET_KEY.pk;
+    if (ELECTION_CURVE) {
+        PROOF = SECRET_KEY.proveKnowledge(ELECTION_UUID, TRUSTEE_UUID);
+        PUBLIC_KEY = SECRET_KEY.pk;
 
-    var pk_val = jQuery.toJSON({'pok': PROOF, 'public_key': PUBLIC_KEY});
-    $('#pk_textarea').val(pk_val);
-    $('#pk_hash').html(b64_sha256(jQuery.toJSON(PUBLIC_KEY)));
+        var pk_val = jQuery.toJSON({'pok': PROOF, 'public_key': PUBLIC_KEY});
+        $('#pk_textarea').val(pk_val);
+        $('#pk_hash').html(PUBLIC_KEY.getHash());
+    } else {
+        PROOF = SECRET_KEY.proveKnowledge(ElGamal.fiatshamir_dlog_challenge_generator);
+        PUBLIC_KEY = SECRET_KEY.pk;
+
+        var pk_val = jQuery.toJSON({'pok': PROOF, 'public_key': PUBLIC_KEY});
+        $('#pk_textarea').val(pk_val);
+        $('#pk_hash').html(b64_sha256(jQuery.toJSON(PUBLIC_KEY)));
+    }
 
     $('#clear_button').show();
     show_sk();

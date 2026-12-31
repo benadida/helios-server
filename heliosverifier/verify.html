@@ -26,6 +26,7 @@
   <script language="javascript" src="js/jscrypto/sha1.js"></script>
   <script language="javascript" src="js/jscrypto/sha2.js"></script>
   <script language="javascript" src="js/jscrypto/helios.js"></script>
+  <script language="javascript" src="js/ec-crypto.js"></script>
 
 <script language="javascript">
 $(document).ready(function() {
@@ -108,8 +109,29 @@ function load_election_and_ballots(election_url) {
     
     // the hash will be computed within the setup function call now
     $.get(election_url, function(raw_json) {
+        var parsed_election;
         try {
-            election = HELIOS.Election.fromJSONString(raw_json);
+            parsed_election = JSON.parse(raw_json);
+        } catch (error) {
+            result_append("<p>It appears that you are trying to verify a private election.</p>");
+            result_append('<p>You can log in as a valid voter or log in as the election admin.</p>');
+            result_append('<a class="btn" href="' + election_url + '">Log in as a valid voter </a>');
+            result_append('<a class="btn" href="/auth/?return_url=/verifier/verify.html?election_url=' + election_url + '">Log in as the election admin</a>');
+            return;
+        }
+        var fail_verification = function(err) {
+            var msg = err ? $('<div/>').text(err.toString()).html() : "unknown error";
+            result_append("==== ERROR during verification: " + msg);
+            result_append("<h3>FINAL RESULT</h3>");
+            result_append("VERIFICATION FAILED");
+        };
+        try {
+            var is_ec = !!(parsed_election && parsed_election.curve);
+            if (is_ec && typeof HELIOS_EC === 'undefined') {
+                throw new Error("Elliptic-curve crypto library failed to load");
+            }
+            var crypto_lib = is_ec ? HELIOS_EC : HELIOS;
+            election = crypto_lib.Election.fromJSONString(raw_json);
             result_append("loaded election: " + election.name);
             result_append("election fingerprint: " + election.get_hash());
 
@@ -122,7 +144,7 @@ function load_election_and_ballots(election_url) {
                 }
 
                 tally[qnum] = $(q.answers).map(function(anum, a) {
-                    return 1;
+                    return is_ec ? election.public_key.identityCiphertext() : 1;
                 });
             });
 
@@ -134,6 +156,7 @@ function load_election_and_ballots(election_url) {
 
                 // load all ballots
                 load_ballots(election_url, ballot_list, [], function(ballots) {
+                  try {
                     result_append("");
                     result_append("<h3>Ballots</h3>");
                     // now load each ballot
@@ -142,12 +165,12 @@ function load_election_and_ballots(election_url) {
                         if (cast_vote.vote == null)
                           return;
 
-                        var vote = HELIOS.EncryptedVote.fromJSONObject(cast_vote.vote, election);
+                        var vote = crypto_lib.EncryptedVote.fromJSONObject(cast_vote.vote, election);
                         result_append("Voter #" + (i+1));
                         result_append("-- UUID: " + cast_vote.voter_uuid);
                         result_append("-- Ballot Tracking Number: " + vote.get_hash());
 
-                        vote.verifyProofs(election.public_key, function(answer_num, choice_num, result, choice) {
+                        var ballot_ok = vote.verifyProofs(election.public_key, function(answer_num, choice_num, result, choice) {
                             overall_result = overall_result && result;
                             if (choice_num != null) {
                                 // keep track of tally
@@ -159,28 +182,41 @@ function load_election_and_ballots(election_url) {
                             }
                         });
 
+                        if (is_ec && !ballot_ok) {
+                            result_append("==== ERROR: ballot verification failed for voter #" + (i+1));
+                            overall_result = false;
+                        }
+
                         result_append("");
                     });
 
                     // get the election result
                     $.get(election_url + "/result", function(result) {
+                      try {
                         var results = $.secureEvalJSON(result);
 
                         // get the trustees and proofs
                         $.get(election_url + "/trustees/", function(trustees_json) {
+                          try {
                            trustees = $.secureEvalJSON(trustees_json);
 
                            // create the Helios objects
-                           trustees = $(trustees).map(function(i, trustee) {return HELIOS.Trustee.fromJSONObject(trustee)});
+                           trustees = $(trustees).map(function(i, trustee) {
+                               return is_ec ? HELIOS_EC.Trustee.fromJSONObject(trustee, election.curve) : HELIOS.Trustee.fromJSONObject(trustee);
+                           });
 
                            // the public key that we'll check
-                           var combined_key = 1;
+                           var combined_key = is_ec ? null : 1;
 
                            result_append("<h3>Trustees</h3>");
                            // verify the keys
                            $(trustees).each(function(i, trustee) {
                               result_append("Trustee #" + (i+1) + ": " + trustee.email);
-                              if (trustee.public_key.verifyKnowledgeOfSecretKey(trustee.pok, ElGamal.fiatshamir_dlog_challenge_generator)) {
+                              var pok_ok = is_ec
+                                  ? (trustee.public_key.verifyKnowledgeOfSecretKey(trustee.pok, election.uuid, trustee.uuid) &&
+                                     trustee.public_key.getHash() == trustee.public_key_hash)
+                                  : trustee.public_key.verifyKnowledgeOfSecretKey(trustee.pok, ElGamal.fiatshamir_dlog_challenge_generator);
+                              if (pok_ok) {
                                   result_append("-- PK " + trustee.public_key_hash + " -- VERIFIED.");
 
                                   // FIXME check the public key hash
@@ -189,13 +225,18 @@ function load_election_and_ballots(election_url) {
                                   overall_result = false;
                               }
 
-                              combined_key = trustee.public_key.multiply(combined_key);
+                              combined_key = (is_ec && combined_key == null)
+                                  ? trustee.public_key
+                                  : trustee.public_key.multiply(combined_key);
 
                               result_append("");
                            });
 
                            // verify the combination of the keys into the final public key
-                           if (combined_key.equals(election.public_key)) {
+                           var combined_ok = combined_key != null &&
+                               (!is_ec || !combined_key.y.isIdentity) &&
+                               combined_key.equals(election.public_key);
+                           if (combined_ok) {
                                result_append("election public key CORRECTLY FORMED");
                            } else {
                                result_append("==== ERROR, election public key doesn't match");
@@ -207,8 +248,6 @@ function load_election_and_ballots(election_url) {
                            $(tally).each(function(q_num, q) {
                                result_append("Question #" + (q_num+1) + ": " + election.questions[q_num].short_name);
                                $(q).each(function(a_num, a) {
-                                   var plaintext = new ElGamal.Plaintext(election.public_key.g.modPow(BigInt.fromInt(results[q_num][a_num]), election.public_key.p), election.public_key);
-
                                    var check = true;
                                    result_append("Answer #" + (a_num + 1) + ": " + election.questions[q_num].answers[a_num] + " - COUNT = " + results[q_num][a_num]);
 
@@ -216,8 +255,12 @@ function load_election_and_ballots(election_url) {
 
                                    // go through the trustees' decryption factors and verify each one
                                    $(trustees).each(function(t_num, trustee) {
-                                       if (trustee.public_key.verifyDecryptionFactor(a, trustee.decryption_factors[q_num][a_num],
-                                                       trustee.decryption_proofs[q_num][a_num], ElGamal.fiatshamir_challenge_generator)) {
+                                       var factor_ok = is_ec
+                                           ? trustee.public_key.verifyDecryptionFactor(a, trustee.decryption_factors[q_num][a_num],
+                                                       trustee.decryption_proofs[q_num][a_num], election.get_hash(), q_num, a_num)
+                                           : trustee.public_key.verifyDecryptionFactor(a, trustee.decryption_factors[q_num][a_num],
+                                                       trustee.decryption_proofs[q_num][a_num], ElGamal.fiatshamir_challenge_generator);
+                                       if (factor_ok) {
                                            result_append("-- Trustee " + trustee.email + ": decryption factor verifies");
                                        } else {
                                            result_append("==== ERROR with Trustee " + trustee.email + ": decryption factor does not verify");
@@ -229,8 +272,14 @@ function load_election_and_ballots(election_url) {
                                    });
 
                                    // recheck decryption factors
-                                   var expected_value = election.public_key.g.modPow(BigInt.fromInt(results[q_num][a_num]), election.public_key.p);                        
-                                   var recomputed_value = a.decrypt(decryption_factors).getM();
+                                   var expected_value, recomputed_value;
+                                   if (is_ec) {
+                                       expected_value = HELIOS_EC.ECPoint.generator(election.curve).mul(results[q_num][a_num]);
+                                       recomputed_value = a.decrypt(decryption_factors);
+                                   } else {
+                                       expected_value = election.public_key.g.modPow(BigInt.fromInt(results[q_num][a_num]), election.public_key.p);
+                                       recomputed_value = a.decrypt(decryption_factors).getM();
+                                   }
                                    if (expected_value.equals(recomputed_value)) {
                                    } else {
                                        check = false;
@@ -249,16 +298,22 @@ function load_election_and_ballots(election_url) {
                            } else {
                              result_append("VERIFICATION FAILED");
                            }
+                          } catch (err) {
+                            fail_verification(err);
+                          }
                         });
+                      } catch (err) {
+                        fail_verification(err);
+                      }
                     });
+                  } catch (err) {
+                    fail_verification(err);
+                  }
                 });
 
             });
     } catch (error) {
-        result_append("<p>It appears that you are trying to verify a private election.</p>");
-        result_append('<p>You can log in as a valid voter or log in as the election admin.</p>');
-        result_append('<a class="btn" href="' + election_url + '">Log in as a valid voter </a>');
-        result_append('<a class="btn" href="/auth/?return_url=/verifier/verify.html?election_url=' + election_url + '">Log in as the election admin</a>');
+        fail_verification(error);
     }
     });
         

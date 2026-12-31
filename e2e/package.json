@@ -1,0 +1,13 @@
+{
+  "name": "helios-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Repeatable Playwright browser end-to-end tests for Helios EC ElGamal elections using Dev Login",
+  "scripts": {
+    "test": "node --test --test-timeout=180000 ec-election.e2e.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.58.0"
+  }
+}

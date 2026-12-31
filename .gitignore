@@ -8,3 +8,6 @@ venv*
 env.sh
 .cache
 .idea/
+helios-ec-crypto/node_modules/
+e2e/node_modules/
+e2e/videos/

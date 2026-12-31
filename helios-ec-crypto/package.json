@@ -1,0 +1,22 @@
+{
+  "name": "helios-ec-crypto",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Elliptic-curve exponential ElGamal (P-384 / P-521) for Helios Voting",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node build.mjs",
+    "test": "tsx --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@noble/curves": "^1.9.7",
+    "@noble/hashes": "^1.8.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0"
+  }
+}
