@@ -17,7 +17,7 @@ from django.conf import settings
 from django.core import mail
 from django.core.files import File
 from django.core.management import call_command
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from django.utils.html import escape as html_escape
 from django_tasks import TaskResultStatus
@@ -1042,6 +1042,10 @@ class DataFormatBlackboxTests(object):
 ## note how TestCase is used as a "mixin" here, so that the generic DataFormatBlackboxTests
 ## does not register as a set of test cases to run, but each concrete data format does.
 
+@override_settings(
+    HELIOS_LEGACY_BALLOT_CIPHERTEXT_CUTOFF_DAYS=None,
+    HELIOS_LEGACY_VOTER_IDENTITY_CUTOFF_DAYS=None,
+)
 class LegacyElectionBlackboxTests(DataFormatBlackboxTests, TestCase):
     fixtures = ['legacy-data.json']
     allow_database_queries = True
@@ -4796,3 +4800,538 @@ class NewTrusteeViewTests(WebTest):
         self.assertContains(response, 'There is already a trustee with that email address')
         self.assertContains(response, 'value="Trustee One Again"')
         self.assertEqual(models.Trustee.objects.filter(election=self.election, email='trustee1@example.com').count(), 1)
+
+
+class LegacyClosedElectionProtectionTests(WebTest):
+    """Individual ballot ciphertexts and voter identities are withheld after cutoff on closed legacy elections."""
+    fixtures = ['users.json']
+    allow_database_queries = True
+
+    def setUp(self):
+        self.admin = auth_models.User.objects.get(user_id='ben@adida.net', user_type='google')
+        self.election, _ = models.Election.get_or_create(
+            short_name='test-legacy-protection',
+            name='Test Legacy Protection',
+            description='Test withholding ciphertexts and voter identities on closed legacy elections',
+            admin=self.admin,
+        )
+        self.election.uuid = str(uuid.uuid4())
+        self.election.questions = [{
+            "answer_urls": [None, None],
+            "answers": ["Yes", "No"],
+            "choice_type": "approval",
+            "max": 1,
+            "min": 0,
+            "question": "Test?",
+            "result_type": "absolute",
+            "short_name": "Test?",
+            "tally_type": "homomorphic",
+        }]
+        self.election.save()
+        self.election.generate_trustee(views.ELGAMAL_PARAMS)
+
+        self.voter_a = models.Voter(
+            uuid='bbbbbbbb-0000-0000-0000-000000000001',
+            election=self.election,
+            voter_login_id='alice_login',
+            voter_name='Alice Secretname',
+            voter_email='alice@example.com',
+        )
+        self.voter_a.generate_password()
+        self.voter_a.save()
+
+        self.voter_b = models.Voter(
+            uuid='aaaaaaaa-0000-0000-0000-000000000002',
+            election=self.election,
+            voter_login_id='zack_login',
+            voter_name='Zack Othername',
+            voter_email='zack@example.com',
+        )
+        self.voter_b.generate_password()
+        self.voter_b.save()
+
+        self.election.freeze()
+        self.election_hash_before = self.election.hash
+
+        ev = homomorphic.EncryptedVote.fromElectionAndAnswers(self.election, [[0]])
+        vote_hash = ev.ld_object.hash.replace('/', '_')
+        self.cast_vote = models.CastVote.objects.create(
+            voter=self.voter_a,
+            vote=ev,
+            vote_hash=vote_hash,
+            cast_at=datetime.datetime.utcnow(),
+            verified_at=datetime.datetime.utcnow(),
+        )
+        self.voter_a.vote = ev
+        self.voter_a.vote_hash = vote_hash
+        self.voter_a.cast_at = self.cast_vote.cast_at
+        self.voter_a.save()
+
+    def _login_admin(self):
+        self.client.get("/")
+        session = self.client.session
+        session['user'] = {'type': self.admin.user_type, 'user_id': self.admin.user_id}
+        session.save()
+
+    def test_open_election_serves_ciphertexts_and_identities_even_if_archived(self):
+        # Archiving an open election does not close it and must not trigger either gate
+        self.election.archived_at = datetime.datetime.utcnow() - datetime.timedelta(days=30)
+        self.election.save()
+
+        self.assertTrue(self.election.ballot_ciphertexts_public()[0])
+        self.assertTrue(self.election.voter_identities_public()[0])
+
+        voters_resp = self.client.get(f"/helios/elections/{self.election.uuid}/voters/")
+        self.assertStatusCode(voters_resp, 200)
+        voters_data = voters_resp.json()
+        by_uuid = {v['uuid']: v for v in voters_data}
+        self.assertEqual(by_uuid[self.voter_a.uuid]['name'], 'Alice Secretname')
+        self.assertIn('voter_id_hash', by_uuid[self.voter_a.uuid])
+
+        last_resp = self.client.get(f"/helios/elections/{self.election.uuid}/ballots/{self.voter_a.uuid}/last")
+        self.assertStatusCode(last_resp, 200)
+        self.assertIn('alpha', last_resp.content.decode('utf-8'))
+
+        cv_resp = self.client.get(f"/helios/v/{self.cast_vote.vote_tinyhash}")
+        self.assertContains(cv_resp, 'Alice Secretname')
+        self.assertContains(cv_resp, 'castvote_content')
+
+    def test_recently_closed_election_within_window_keeps_both_public(self):
+        # Voting ended 4 days ago and results were released 1 day ago (within the 5-day window),
+        # so the 5-day post-release audit window runs from result_released_at (until day 6).
+        self.election.voting_ended_at = datetime.datetime.utcnow() - datetime.timedelta(days=4)
+        self.election.result = [[1, 0]]
+        self.election.result_released_at = datetime.datetime.utcnow() - datetime.timedelta(days=1)
+        self.election.save()
+
+        self.assertTrue(self.election.ballot_ciphertexts_public()[0])
+        self.assertTrue(self.election.voter_identities_public()[0])
+
+        last_resp = self.client.get(f"/helios/elections/{self.election.uuid}/ballots/{self.voter_a.uuid}/last")
+        self.assertStatusCode(last_resp, 200)
+
+        view_resp = self.client.get(f"/helios/elections/{self.election.uuid}/view")
+        self.assertContains(view_resp, '/verifier/verify.html')
+
+    def test_closed_legacy_election_past_cutoff_blocks_all_users_including_admins(self):
+        named_voter_hash = self.voter_a.hash
+
+        self.election.voting_ended_at = datetime.datetime.utcnow() - datetime.timedelta(days=7)
+        self.election.result = [[1, 0]]
+        self.election.result_released_at = datetime.datetime.utcnow() - datetime.timedelta(days=6)
+        self.election.save()
+
+        self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+        self.assertFalse(self.election.voter_identities_public()[0])
+
+        # Election hash and vote hash are unchanged
+        self.assertEqual(models.Election.objects.get(pk=self.election.pk).hash, self.election_hash_before)
+
+        for as_admin in (False, True):
+            if as_admin:
+                self._login_admin()
+
+            # 1. Ballot ciphertext JSON endpoints return 403
+            for url in [
+                f"/helios/elections/{self.election.uuid}/ballots/{self.voter_a.uuid}/last",
+                f"/helios/elections/{self.election.uuid}/ballots/{self.voter_a.uuid}/all",
+            ]:
+                resp = self.client.get(url)
+                self.assertStatusCode(resp, 403)
+                self.assertNotIn('alpha', resp.content.decode('utf-8'))
+
+            # 2. Cast-vote receipt pages hide both voter name and ciphertext while preserving tracker
+            for url in [
+                f"/helios/v/{self.cast_vote.vote_tinyhash}",
+                f"/helios/vh/{self.cast_vote.vote_hash}",
+            ]:
+                resp = self.client.get(url)
+                self.assertStatusCode(resp, 200)
+                self.assertContains(resp, self.cast_vote.vote_hash)
+                self.assertContains(resp, self.voter_a.uuid)
+                self.assertNotContains(resp, 'Alice Secretname')
+                self.assertNotContains(resp, 'castvote_content')
+                self.assertNotContains(resp, 'alpha')
+
+            # 3. /voters/ and /voters/<uuid> omit name, voter_id_hash, voter_type
+            voters_resp = self.client.get(f"/helios/elections/{self.election.uuid}/voters/")
+            self.assertStatusCode(voters_resp, 200)
+            for v in voters_resp.json():
+                self.assertEqual(set(v.keys()), {'election_uuid', 'uuid'})
+
+            one_v_resp = self.client.get(f"/helios/elections/{self.election.uuid}/voters/{self.voter_a.uuid}")
+            self.assertStatusCode(one_v_resp, 200)
+            self.assertEqual(set(one_v_resp.json().keys()), {'election_uuid', 'uuid'})
+
+            # 4. /ballots/ stays 200 with vote_hash intact, voter_hash matching redacted voter JSON
+            ballots_resp = self.client.get(f"/helios/elections/{self.election.uuid}/ballots/")
+            self.assertStatusCode(ballots_resp, 200)
+            ballots = ballots_resp.json()
+            self.assertEqual(len(ballots), 1)
+            self.assertEqual(ballots[0]['vote_hash'], self.cast_vote.vote_hash)
+            self.assertNotEqual(ballots[0]['voter_hash'], named_voter_hash)
+            self.assertEqual(
+                ballots[0]['voter_hash'],
+                crypto_utils.hash_b64(one_v_resp.content.decode('utf-8')),
+            )
+
+            # 5. HTML /voters/list hides all PII even for admins, sorts by uuid, blocks name/email search oracle
+            list_resp = self.client.get(f"/helios/elections/{self.election.uuid}/voters/list")
+            self.assertStatusCode(list_resp, 200)
+            body = list_resp.content.decode('utf-8')
+            for forbidden in ('Alice Secretname', 'alice_login', 'alice@example.com', 'Zack Othername', 'zack_login'):
+                self.assertNotIn(forbidden, body)
+            # Sorted by uuid: voter_b (aaaaaaaa-...) appears before voter_a (bbbbbbbb-...)
+            self.assertLess(body.index(self.voter_b.uuid), body.index(self.voter_a.uuid))
+
+            # Name search must not reveal voter_a's tracker
+            oracle_resp = self.client.get(f"/helios/elections/{self.election.uuid}/voters/list?q=Alice")
+            self.assertNotContains(oracle_resp, self.cast_vote.vote_hash)
+            # Searching by ballot tracker still works
+            tracker_resp = self.client.get(
+                f"/helios/elections/{self.election.uuid}/voters/list?{urlencode({'q': self.cast_vote.vote_hash[:12]})}"
+            )
+            self.assertContains(tracker_resp, self.cast_vote.vote_hash)
+
+            # 6. CSV download omits PII and Vote Cast At even for admins, blocks name search
+            csv_resp = self.client.get(f"/helios/elections/{self.election.uuid}/voters/download-csv")
+            self.assertStatusCode(csv_resp, 200)
+            csv_body = csv_resp.content.decode('utf-8')
+            self.assertIn('Voter UUID,Smart Ballot Tracker', csv_body)
+            self.assertNotIn('Vote Cast At', csv_body)
+            for forbidden in ('Alice Secretname', 'alice_login', 'alice@example.com', 'Name', 'Login', 'Email Address'):
+                self.assertNotIn(forbidden, csv_body)
+
+            csv_oracle = self.client.get(f"/helios/elections/{self.election.uuid}/voters/download-csv?q=Alice")
+            self.assertNotContains(csv_oracle, self.cast_vote.vote_hash)
+
+            # 7. Election view hides verify.html link
+            view_resp = self.client.get(f"/helios/elections/{self.election.uuid}/view")
+            self.assertNotContains(view_resp, '/verifier/verify.html')
+
+    def test_closure_timestamps_and_scheme_scoping(self):
+        six_days_ago = datetime.datetime.utcnow() - datetime.timedelta(days=6)
+
+        # Tallied but never released -> past cutoff
+        self.election.tallying_started_at = six_days_ago
+        self.election.save()
+        self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+        self.assertFalse(self.election.voter_identities_public()[0])
+
+        # Scheduled end passed, never tallied -> past cutoff
+        self.election.tallying_started_at = None
+        self.election.voting_ends_at = six_days_ago
+        self.election.save()
+        self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+        self.assertFalse(self.election.voter_identities_public()[0])
+
+        # Extended into the future -> election is open again
+        self.election.voting_extended_until = datetime.datetime.utcnow() + datetime.timedelta(days=1)
+        self.election.save()
+        self.assertTrue(self.election.ballot_ciphertexts_public()[0])
+        self.assertTrue(self.election.voter_identities_public()[0])
+
+        # Scheme scoping: 2011/01 is legacy, 2026/* EC schemes are unaffected
+        self.election.result_released_at = six_days_ago
+        self.election.datatype = '2011/01/Election'
+        self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+        self.assertFalse(self.election.voter_identities_public()[0])
+
+        self.election.datatype = '2026/p384/Election'
+        self.assertTrue(self.election.ballot_ciphertexts_public()[0])
+        self.assertTrue(self.election.voter_identities_public()[0])
+
+        self.election.datatype = '2026/p521/Election'
+        self.assertTrue(self.election.ballot_ciphertexts_public()[0])
+        self.assertTrue(self.election.voter_identities_public()[0])
+
+    def test_independent_cutoff_settings_and_disable(self):
+        self.election.result_released_at = datetime.datetime.utcnow() - datetime.timedelta(days=6)
+        self.election.save()
+
+        # Identities withheld at 5 days while ciphertexts stay open at 30 days
+        with self.settings(
+            HELIOS_LEGACY_VOTER_IDENTITY_CUTOFF_DAYS=5,
+            HELIOS_LEGACY_BALLOT_CIPHERTEXT_CUTOFF_DAYS=30,
+        ):
+            self.assertFalse(self.election.voter_identities_public()[0])
+            self.assertTrue(self.election.ballot_ciphertexts_public()[0])
+            self.assertStatusCode(
+                self.client.get(f"/helios/elections/{self.election.uuid}/ballots/{self.voter_a.uuid}/last"),
+                200,
+            )
+            voters = self.client.get(f"/helios/elections/{self.election.uuid}/voters/").json()
+            self.assertEqual(set(voters[0].keys()), {'election_uuid', 'uuid'})
+
+        # Disabling both via None re-allows access
+        with self.settings(
+            HELIOS_LEGACY_VOTER_IDENTITY_CUTOFF_DAYS=None,
+            HELIOS_LEGACY_BALLOT_CIPHERTEXT_CUTOFF_DAYS=None,
+        ):
+            self.assertTrue(self.election.voter_identities_public()[0])
+            self.assertTrue(self.election.ballot_ciphertexts_public()[0])
+
+        # Cutoff of 0 enforces immediately upon closure
+        with self.settings(
+            HELIOS_LEGACY_VOTER_IDENTITY_CUTOFF_DAYS=0,
+            HELIOS_LEGACY_BALLOT_CIPHERTEXT_CUTOFF_DAYS=0,
+        ):
+            self.election.result_released_at = datetime.datetime.utcnow()
+            self.election.save()
+            self.assertFalse(self.election.voter_identities_public()[0])
+            self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+
+    def test_admin_cannot_bypass_via_release_extend_email_or_delete(self):
+        self._login_admin()
+        csrf = self.client.session['csrf_token']
+
+        # H1: Re-releasing a result past cutoff returns 403 and does not reset result_released_at
+        old_release = datetime.datetime.utcnow() - datetime.timedelta(days=10)
+        self.election.result = [[1, 0]]
+        self.election.result_released_at = old_release
+        self.election.save()
+
+        re_release_resp = self.client.post(
+            f"/helios/elections/{self.election.uuid}/release_result",
+            {'csrf_token': csrf},
+        )
+        self.assertStatusCode(re_release_resp, 403)
+        self.election.refresh_from_db()
+        self.assertEqual(self.election.result_released_at, old_release)
+        self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+        self.assertFalse(self.election.voter_identities_public()[0])
+
+        # H2: voters_email?voter_id=... cannot be used as a login/name oracle once identities are withheld
+        email_get = self.client.get(
+            f"/helios/elections/{self.election.uuid}/voters/email?voter_id={self.voter_a.voter_login_id}"
+        )
+        self.assertStatusCode(email_get, 403)
+        self.assertNotIn('Alice Secretname', email_get.content.decode('utf-8'))
+        email_missing = self.client.get(
+            f"/helios/elections/{self.election.uuid}/voters/email?voter_id=nonexistent_login"
+        )
+        self.assertStatusCode(email_missing, 403)
+
+        # M1 & L1: On a closed-by-schedule untallied election past cutoff, admin cannot extend or delete voters
+        self.election.result = None
+        self.election.result_released_at = None
+        self.election.voting_ends_at = datetime.datetime.utcnow() - datetime.timedelta(days=10)
+        self.election.save()
+
+        tomorrow = (datetime.datetime.utcnow() + datetime.timedelta(days=1)).strftime('%Y-%m-%d %H:%M:%S')
+        extend_resp = self.client.post(
+            f"/helios/elections/{self.election.uuid}/extend",
+            {'csrf_token': csrf, 'voting_extended_until': tomorrow},
+        )
+        self.assertStatusCode(extend_resp, 403)
+        self.election.refresh_from_db()
+        self.assertIsNone(self.election.voting_extended_until)
+        self.assertFalse(self.election.voter_identities_public()[0])
+
+        delete_resp = self.client.post(
+            f"/helios/elections/{self.election.uuid}/voters/{self.voter_a.uuid}/delete",
+            {'csrf_token': csrf},
+        )
+        self.assertStatusCode(delete_resp, 403)
+        self.assertTrue(models.Voter.objects.filter(pk=self.voter_a.pk).exists())
+
+        # /compute_tally cannot reopen gates on an election closed by schedule past cutoff
+        tally_sched_resp = self.client.post(
+            f"/helios/elections/{self.election.uuid}/compute_tally",
+            {'csrf_token': csrf},
+        )
+        self.assertStatusCode(tally_sched_resp, 403)
+        self.election.refresh_from_db()
+        self.assertIsNone(self.election.tallying_started_at)
+        self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+        self.assertFalse(self.election.voter_identities_public()[0])
+
+        # /compute_tally cannot reset an old tallying_started_at past cutoff
+        old_tally_start = datetime.datetime.utcnow() - datetime.timedelta(days=10)
+        self.election.voting_ends_at = None
+        self.election.tallying_started_at = old_tally_start
+        self.election.save()
+        tally_old_resp = self.client.post(
+            f"/helios/elections/{self.election.uuid}/compute_tally",
+            {'csrf_token': csrf},
+        )
+        self.assertStatusCode(tally_old_resp, 403)
+        self.election.refresh_from_db()
+        self.assertEqual(self.election.tallying_started_at, old_tally_start)
+
+        # Within the window, re-POSTing /compute_tally preserves existing tallying_started_at instead of resetting it
+        recent_tally_start = datetime.datetime.utcnow() - datetime.timedelta(days=3)
+        self.election.tallying_started_at = recent_tally_start
+        self.election.save()
+        tally_recent_resp = self.client.post(
+            f"/helios/elections/{self.election.uuid}/compute_tally",
+            {'csrf_token': csrf},
+        )
+        self.assertStatusCode(tally_recent_resp, 302)
+        self.election.refresh_from_db()
+        self.assertEqual(self.election.tallying_started_at, recent_tally_start)
+
+        # H1: Releasing results on a long-closed tallied election must NOT reopen either gate
+        self.election.voting_ended_at = datetime.datetime.utcnow() - datetime.timedelta(days=365)
+        self.election.tallying_started_at = datetime.datetime.utcnow() - datetime.timedelta(days=365)
+        self.election.result = [[1, 0]]
+        self.election.result_released_at = None
+        self.election.save()
+        self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+        self.assertFalse(self.election.voter_identities_public()[0])
+
+        late_release_resp = self.client.post(
+            f"/helios/elections/{self.election.uuid}/release_result",
+            {'csrf_token': csrf},
+        )
+        self.assertStatusCode(late_release_resp, 302)
+        self.election.refresh_from_db()
+        self.assertIsNotNone(self.election.result_released_at)
+        # Gates remain strictly closed even after the late release
+        self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+        self.assertFalse(self.election.voter_identities_public()[0])
+        self.assertStatusCode(
+            self.client.get(f"/helios/elections/{self.election.uuid}/ballots/{self.voter_a.uuid}/last"),
+            403,
+        )
+
+        # M1: /extend is blocked even INSIDE the 5-day grace window once voting has stopped
+        self.election.voting_ended_at = None
+        self.election.tallying_started_at = None
+        self.election.result = None
+        self.election.result_released_at = None
+        self.election.voting_ends_at = datetime.datetime.utcnow() - datetime.timedelta(days=4, hours=23)
+        self.election.save()
+        self.assertTrue(self.election.ballot_ciphertexts_public()[0])
+        extend_grace_resp = self.client.post(
+            f"/helios/elections/{self.election.uuid}/extend",
+            {'csrf_token': csrf, 'voting_extended_until': tomorrow},
+        )
+        self.assertStatusCode(extend_grace_resp, 403)
+        self.election.refresh_from_db()
+        self.assertIsNone(self.election.voting_extended_until)
+
+        # L2: Starting tally inside the grace window does not reset earliest closure timestamp
+        self.election.tallying_started_at = datetime.datetime.utcnow()
+        self.election.save()
+        # With voting_ends_at 4d23h ago and cutoff 5d, effective closed_at is still voting_ends_at (not now)
+        now = datetime.datetime.utcnow()
+        self.assertEqual(self.election._legacy_closed_at(now, 5), self.election.voting_ends_at)
+
+        # M2: /voters/upload is blocked past cutoff on a closed-by-schedule untallied election
+        self.election.tallying_started_at = None
+        self.election.voting_ends_at = datetime.datetime.utcnow() - datetime.timedelta(days=10)
+        self.election.save()
+        upload_get = self.client.get(f"/helios/elections/{self.election.uuid}/voters/upload")
+        self.assertStatusCode(upload_get, 403)
+
+        # L1: /log/download-csv redacts deleted voter identities (including spaces) once identities are withheld
+        self.election.append_log("Voter password/alice@example.com and their vote were removed after election was frozen")
+        self.election.append_log("Voter ldap/Alice Smith removed after election was frozen")
+        self.election.append_log("Voter file added")
+        log_resp = self.client.get(f"/helios/elections/{self.election.uuid}/log/download-csv")
+        self.assertStatusCode(log_resp, 200)
+        log_csv = log_resp.content.decode('utf-8')
+        self.assertNotIn('alice@example.com', log_csv)
+        self.assertNotIn('Alice', log_csv)
+        self.assertNotIn('Smith', log_csv)
+        self.assertIn('Voter [redacted] and their vote were removed after election was frozen', log_csv)
+        self.assertIn('Voter [redacted] removed after election was frozen', log_csv)
+        self.assertIn('Voter file added', log_csv)
+
+        # Fallback: encrypted_tally with no pre-release closure timestamps keeps created_at even after result_released_at
+        old_created = datetime.datetime.utcnow() - datetime.timedelta(days=365)
+        models.Election.objects.filter(pk=self.election.pk).update(created_at=old_created)
+        self.election.refresh_from_db()
+        self.election.voting_ends_at = None
+        self.election.voting_extended_until = None
+        self.election.voting_ended_at = None
+        self.election.tallying_started_at = None
+        self.election.result = [[1, 0]]
+        self.election.result_released_at = None
+        self.election.save()
+        self.election.compute_tally()
+        self.election.refresh_from_db()
+        self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+        self.assertFalse(self.election.voter_identities_public()[0])
+
+        fallback_release_resp = self.client.post(
+            f"/helios/elections/{self.election.uuid}/release_result",
+            {'csrf_token': csrf},
+        )
+        self.assertStatusCode(fallback_release_resp, 302)
+        self.election.refresh_from_db()
+        self.assertIsNotNone(self.election.result_released_at)
+        self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+        self.assertFalse(self.election.voter_identities_public()[0])
+
+        # L4: Bulk /voters/email preview does not leak first voter's voter_type
+        bulk_email_resp = self.client.get(f"/helios/elections/{self.election.uuid}/voters/email")
+        self.assertStatusCode(bulk_email_resp, 200)
+        self.assertNotIn('Your voter ID: <VOTER_LOGIN_ID>', bulk_email_resp.content.decode('utf-8'))
+
+        # M3: Site-admin /helios/stats/user-search omits closed legacy elections from elections_as_voter
+        self.admin.admin_p = True
+        self.admin.save()
+        models.Voter.objects.create(
+            uuid=str(uuid.uuid4()),
+            election=self.election,
+            user=self.admin,
+            voter_login_id=self.admin.user_id,
+            voter_name=self.admin.name,
+            voter_email=self.admin.user_id,
+        )
+        stats_resp = self.client.get(f"/helios/stats/user-search?q={self.admin.user_id}")
+        self.assertStatusCode(stats_resp, 200)
+        self.assertEqual(len(stats_resp.context['users_with_elections']), 1)
+        voter_election_uuids = [e.uuid for e in stats_resp.context['users_with_elections'][0]['elections_as_voter']]
+        self.assertNotIn(self.election.uuid, voter_election_uuids)
+
+    def test_unfrozen_draft_with_stale_voting_ends_at_is_not_gated(self):
+        # M2: An unfrozen draft with a past scheduled end date must not hide voters from the admin
+        draft = models.Election.objects.create(
+            uuid=str(uuid.uuid4()),
+            short_name='test-stale-draft',
+            name='Stale Draft',
+            description='Unfrozen draft',
+            admin=self.admin,
+            voting_ends_at=datetime.datetime.utcnow() - datetime.timedelta(days=20),
+            frozen_at=None,
+        )
+        self.assertTrue(draft.voter_identities_public()[0])
+        self.assertTrue(draft.ballot_ciphertexts_public()[0])
+
+    def test_2011_01_election_http_redaction(self):
+        # L4: HTTP-level check for 2011/01/Election voter redaction
+        self.election.datatype = '2011/01/Election'
+        self.election.result_released_at = datetime.datetime.utcnow() - datetime.timedelta(days=10)
+        self.election.save()
+
+        voters_resp = self.client.get(f"/helios/elections/{self.election.uuid}/voters/")
+        self.assertStatusCode(voters_resp, 200)
+        for v in voters_resp.json():
+            self.assertEqual(set(v.keys()), {'election_uuid', 'uuid', 'a'})
+
+        one_resp = self.client.get(f"/helios/elections/{self.election.uuid}/voters/{self.voter_a.uuid}")
+        self.assertStatusCode(one_resp, 200)
+        self.assertEqual(set(one_resp.json().keys()), {'election_uuid', 'uuid', 'a'})
+
+        last_resp = self.client.get(f"/helios/elections/{self.election.uuid}/ballots/{self.voter_a.uuid}/last")
+        self.assertStatusCode(last_resp, 403)
+
+
+class LegacyFixtureDefaultProtectionTests(TestCase):
+    """The 2010 legacy fixture election is automatically protected under default settings."""
+    fixtures = ['legacy-data.json']
+
+    def test_2010_legacy_election_redacts_voters_and_blocks_ciphertexts(self):
+        election = models.Election.objects.all()[0]
+        voters_resp = self.client.get(f"/helios/elections/{election.uuid}/voters/")
+        self.assertEqual(voters_resp.status_code, 200)
+        voters = voters_resp.json()
+        self.assertGreater(len(voters), 0)
+        for v in voters:
+            self.assertEqual(set(v.keys()), {'election_uuid', 'uuid'})
+
+        last_resp = self.client.get(f"/helios/elections/{election.uuid}/ballots/{voters[0]['uuid']}/last")
+        self.assertEqual(last_resp.status_code, 403)

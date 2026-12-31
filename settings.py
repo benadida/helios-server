@@ -275,6 +275,20 @@ HELIOS_VOTERS_EMAIL = True
 # Number of weeks after tallying when voter emails should be disabled
 HELIOS_VOTER_EMAIL_CUTOFF_WEEKS = int(get_from_env('HELIOS_VOTER_EMAIL_CUTOFF_WEEKS', '3'))
 
+
+def _parse_cutoff_days(env_name, default):
+    val = get_from_env(env_name, default)
+    if val is None or str(val).strip() == '':
+        return None
+    days = int(val)
+    return None if days < 0 else days
+
+
+# Number of days after a legacy election closes before individual ballot ciphertexts and voter identities
+# stop being served (applies to all users, including admins; set to -1 or empty to disable)
+HELIOS_LEGACY_BALLOT_CIPHERTEXT_CUTOFF_DAYS = _parse_cutoff_days('HELIOS_LEGACY_BALLOT_CIPHERTEXT_CUTOFF_DAYS', '5')
+HELIOS_LEGACY_VOTER_IDENTITY_CUTOFF_DAYS = _parse_cutoff_days('HELIOS_LEGACY_VOTER_IDENTITY_CUTOFF_DAYS', '5')
+
 # are elections private by default?
 HELIOS_PRIVATE_DEFAULT = False
 

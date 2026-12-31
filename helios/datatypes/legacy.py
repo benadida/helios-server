@@ -72,13 +72,16 @@ class Voter(LegacyObject):
     FIELDS = ['election_uuid', 'uuid', 'voter_type', 'voter_id_hash', 'name']
 
     ALIASED_VOTER_FIELDS = ['election_uuid', 'uuid', 'alias']
+    REDACTED_VOTER_FIELDS = ['election_uuid', 'uuid']
 
     def toDict(self, complete=False):
         """
-        depending on whether the voter is aliased, use different fields
+        depending on whether the voter is aliased or identities are withheld, use different fields
         """
         if self.wrapped_obj.alias is not None:
             return super(Voter, self).toDict(self.ALIASED_VOTER_FIELDS, complete = complete)
+        elif not self.wrapped_obj.election.voter_identities_public()[0]:
+            return super(Voter, self).toDict(self.REDACTED_VOTER_FIELDS, complete = complete)
         else:
             return super(Voter,self).toDict(complete = complete)
 

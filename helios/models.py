@@ -487,6 +487,90 @@ class Election(HeliosModel):
 
     return (True, None)
 
+  LEGACY_CRYPTO_DATATYPES = ('legacy/Election', '2011/01/Election')
+
+  def is_legacy_crypto(self):
+    return self.datatype in self.LEGACY_CRYPTO_DATATYPES
+
+  def _legacy_closed_at(self, now, cutoff_days):
+    """
+    Return the monotonic UTC closure timestamp for this election, or None if it has not closed.
+    Requires frozen_at so unfrozen drafts with stale scheduled dates are never treated as closed.
+    Computes the earliest closure evidence (tallying, voting_ended_at, passed scheduled end,
+    result_released_at, or created_at if encrypted_tally exists without timestamps) so later
+    events cannot reopen an expired gate. Honours result_released_at only if results were
+    released before the cutoff window elapsed from that earliest closure timestamp.
+    Does not use archived_at, which is a reversible admin toggle that does not close voting.
+    """
+    if not self.frozen_at:
+      return None
+
+    candidates = []
+    for ts in (
+        self.tallying_started_at,
+        self.voting_ended_at,
+        self.tallies_combined_at,
+        self.tallying_finished_at,
+    ):
+      if ts is not None:
+        candidates.append(ts)
+
+    scheduled_end = self.voting_extended_until or self.voting_ends_at
+    if scheduled_end is not None and now >= scheduled_end:
+      candidates.append(scheduled_end)
+
+    if not candidates and self.encrypted_tally:
+      candidates.append(self.created_at)
+
+    if self.result_released_at is not None:
+      candidates.append(self.result_released_at)
+
+    if not candidates:
+      return None
+
+    earliest = min(candidates)
+    if (
+        self.result_released_at is not None
+        and self.result_released_at < earliest + datetime.timedelta(days=cutoff_days)
+    ):
+      return self.result_released_at
+    return earliest
+
+  def _past_legacy_closure_cutoff(self, cutoff_days):
+    if not self.is_legacy_crypto() or cutoff_days is None:
+      return False
+    now = datetime.datetime.utcnow()
+    closed_at = self._legacy_closed_at(now, cutoff_days)
+    if closed_at is None:
+      return False
+    return closed_at <= now - datetime.timedelta(days=cutoff_days)
+
+  def ballot_ciphertexts_public(self):
+    """
+    Check if individual cast ballot ciphertexts may be served.
+    Returns (allowed: bool, reason: str|None). Applies to all users, including admins.
+    """
+    days = settings.HELIOS_LEGACY_BALLOT_CIPHERTEXT_CUTOFF_DAYS
+    if self._past_legacy_closure_cutoff(days):
+      return (
+          False,
+          f"Individual ballot ciphertexts are no longer available more than {days} day{'s' if days != 1 else ''} after a closed legacy election",
+      )
+    return (True, None)
+
+  def voter_identities_public(self):
+    """
+    Check if voter identities (name, login, email, voter_id_hash) may be served.
+    Returns (allowed: bool, reason: str|None). Applies to all users, including admins.
+    """
+    days = settings.HELIOS_LEGACY_VOTER_IDENTITY_CUTOFF_DAYS
+    if self._past_legacy_closure_cutoff(days):
+      return (
+          False,
+          f"Voter identities are no longer available more than {days} day{'s' if days != 1 else ''} after a closed legacy election",
+      )
+    return (True, None)
+
   def can_modify_voters(self):
     """
     Check if voter modifications (uploads, deletions) are allowed for this election.
@@ -517,7 +601,7 @@ class Election(HeliosModel):
         tally.add_vote(voter.vote, verify_p=False)
 
     self.encrypted_tally = tally
-    self.save()
+    self.save(update_fields=['encrypted_tally'])
 
   def ready_for_decryption(self):
     return self.encrypted_tally is not None
@@ -536,7 +620,7 @@ class Election(HeliosModel):
     """
     release the result that should already be computed
     """
-    if not self.has_complete_result:
+    if not self.has_complete_result or self.result_released_at:
       return
 
     self.result_released_at = datetime.datetime.utcnow()

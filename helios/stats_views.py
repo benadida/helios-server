@@ -123,8 +123,11 @@ def user_search(request):
     # Get elections where user is admin (creator or additional admin)
     elections_as_admin = Election.get_by_user_as_admin(found_user)
 
-    # Get elections where user is a voter
-    elections_as_voter = Election.get_by_user_as_voter(found_user)
+    # Get elections where user is a voter (omit closed legacy elections whose identities are withheld)
+    elections_as_voter = [
+      e for e in Election.get_by_user_as_voter(found_user)
+      if e.voter_identities_public()[0]
+    ]
 
     # Get elections where user is a trustee (by email matching user_id)
     elections_as_trustee = Election.objects.filter(

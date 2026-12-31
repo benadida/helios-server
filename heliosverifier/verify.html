@@ -55,14 +55,25 @@ function load_ballots(election_url, ballot_list, ballots, final_callback) {
     result_append("loading ballot for voter #" + (ballots.length + 1));
         
     // get the next ballot
-    $.get(election_url + "/ballots/" + ballot_list[ballots.length].uuid + '/last', function(result) {
-        var new_ballot = jQuery.secureEvalJSON(result);
-        ballots.push(new_ballot);
-        if (new_ballot.vote == null)
-          result_append("no ballot for this voter #" + ballots.length);
-        else
-          result_append("FOUND a ballot for voter #" + ballots.length);
-        load_ballots(election_url, ballot_list, ballots, final_callback);
+    $.ajax({
+        url: election_url + "/ballots/" + ballot_list[ballots.length].uuid + '/last',
+        type: 'GET',
+        success: function(result) {
+            var new_ballot = jQuery.secureEvalJSON(result);
+            ballots.push(new_ballot);
+            if (new_ballot.vote == null)
+              result_append("no ballot for this voter #" + ballots.length);
+            else
+              result_append("FOUND a ballot for voter #" + ballots.length);
+            load_ballots(election_url, ballot_list, ballots, final_callback);
+        },
+        error: function(xhr) {
+            if (xhr.status == 403) {
+                result_append("<b>Individual ballot ciphertexts are no longer available for this closed election.</b>");
+            } else {
+                result_append("<b>ERROR loading ballot (HTTP " + xhr.status + ").</b>");
+            }
+        }
     });
 }
 

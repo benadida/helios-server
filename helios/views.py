@@ -9,6 +9,7 @@ import base64
 import datetime
 import logging
 import os
+import re
 import uuid
 from urllib.parse import urlencode
 
@@ -139,7 +140,17 @@ def election_vote_shortcut(request, election_short_name):
 
 @election_view()
 def _castvote_shortcut_by_election(request, election, cast_vote):
-  return render_template(request, 'castvote', {'cast_vote' : cast_vote, 'vote_content': cast_vote.vote.toJSON(), 'the_voter': cast_vote.voter, 'election': election})
+  ciphertexts_public, _ = election.ballot_ciphertexts_public()
+  identities_public, _ = election.voter_identities_public()
+  vote_content = cast_vote.vote.toJSON() if ciphertexts_public else None
+  return render_template(request, 'castvote', {
+      'cast_vote': cast_vote,
+      'vote_content': vote_content,
+      'ballot_ciphertexts_public': ciphertexts_public,
+      'voter_identities_public': identities_public,
+      'the_voter': cast_vote.voter,
+      'election': election,
+  })
   
 def castvote_shortcut(request, vote_tinyhash):
   try:
@@ -265,6 +276,15 @@ def one_election_schedule(request, election):
 
 @election_admin()
 def one_election_extend(request, election):
+  if (
+      election.tallying_started_at
+      or election.encrypted_tally
+      or (election.is_legacy_crypto() and election.frozen_at and election.voting_has_stopped())
+      or not election.ballot_ciphertexts_public()[0]
+      or not election.voter_identities_public()[0]
+  ):
+    return HttpResponseForbidden("Voting can no longer be extended for this closed election.")
+
   if request.method == "GET":
     election_form = forms.ElectionTimeExtensionForm({'voting_extended_until': election.voting_extended_until})
   else:
@@ -352,6 +372,7 @@ def one_election_view(request, election):
 
   # should we show the result?
   show_result = election.result_released_at or (election.result and admin_p)
+  ballot_ciphertexts_public, _ = election.ballot_ciphertexts_public()
 
   return render_template(request, 'election_view',
                          {'election' : election, 'trustees': trustees, 'admin_p': admin_p, 'user': user,
@@ -359,6 +380,7 @@ def one_election_view(request, election):
                           'can_feature_p': can_feature_p, 'election_url' : election_url, 
                           'vote_url': vote_url, 'election_badge_url' : election_badge_url,
                           'show_result': show_result,
+                          'ballot_ciphertexts_public': ballot_ciphertexts_public,
                           'test_cookie_url': test_cookie_url})
 
 def test_cookie(request):
@@ -1121,7 +1143,7 @@ def voter_delete(request, election, voter_uuid):
   check_csrf(request)
 
   can_delete, _ = election.can_modify_voters()
-  if not can_delete:
+  if not can_delete or not election.voter_identities_public()[0] or not election.ballot_ciphertexts_public()[0]:
     raise PermissionDenied()
 
   voter = Voter.get_by_election_and_uuid(election, voter_uuid)
@@ -1354,6 +1376,13 @@ def one_election_compute_tally(request, election):
   if not _check_election_tally_type(election):
     return HttpResponseRedirect(settings.SECURE_URL_HOST + reverse(url_names.election.ELECTION_VIEW,args=[election.election_id]))
 
+  if (
+      election.result_released_at
+      or not election.ballot_ciphertexts_public()[0]
+      or not election.voter_identities_public()[0]
+  ):
+    return HttpResponseForbidden("Tallying can no longer be started for this closed election.")
+
   num_pending_votes = election.num_pending_votes
 
   if request.method == "GET":
@@ -1371,10 +1400,12 @@ def one_election_compute_tally(request, election):
       'num_pending_votes': num_pending_votes
     })
 
+  now = datetime.datetime.utcnow()
   if not election.voting_ended_at:
-    election.voting_ended_at = datetime.datetime.utcnow()
+    election.voting_ended_at = now
 
-  election.tallying_started_at = datetime.datetime.utcnow()
+  if not election.tallying_started_at:
+    election.tallying_started_at = now
   with transaction.atomic():
     election.save()
     tasks.election_compute_tally.enqueue(election_id = election.id)
@@ -1438,6 +1469,9 @@ def release_result(request, election):
 
   if request.method == "POST":
     check_csrf(request)
+
+    if election.result_released_at:
+      return HttpResponseForbidden("Results have already been released for this election.")
 
     election.release_result()
     election.save()
@@ -1511,11 +1545,14 @@ def voters_list_pretty(request, election):
     limit = 50
   q = request.GET.get('q','')
   
-  order_by = 'user__user_id'
+  identities_public, _ = election.voter_identities_public()
 
-  # unless it's by alias, in which case we better go by UUID
   if election.use_voter_aliases:
     order_by = 'alias'
+  elif not identities_public:
+    order_by = 'uuid'
+  else:
+    order_by = 'user__user_id'
 
   user = get_user(request)
   admin_p = user_can_admin_election(user, election)
@@ -1540,7 +1577,13 @@ def voters_list_pretty(request, election):
   if q != '':
     from django.db.models import Q
     
-    if admin_p:
+    if not identities_public:
+      # Never search by name, email, or login ID once identities are withheld (all users, including admins)
+      query = Q(vote_hash__icontains=q)
+      if election.use_voter_aliases:
+        query |= Q(alias__icontains=q)
+      voters = voters.filter(query)
+    elif admin_p:
       # Admins can search all fields
       query = Q(voter_name__icontains=q) | Q(voter_email__icontains=q) | Q(voter_login_id__icontains=q)
       if election.use_voter_aliases:
@@ -1563,10 +1606,15 @@ def voters_list_pretty(request, election):
 
   # Check if voter modifications (uploads, deletions) are allowed
   can_modify_voters, modify_voters_disabled_reason = election.can_modify_voters()
+  ciphertexts_public, ciphertexts_reason = election.ballot_ciphertexts_public()
+  if can_modify_voters and (not identities_public or not ciphertexts_public):
+    can_modify_voters = False
+    modify_voters_disabled_reason = "Election has closed"
 
   return render_template(request, 'voters_list',
                          {'election': election, 'voters_page': voters_page,
                           'voters': voters_page.object_list, 'admin_p': admin_p,
+                          'voter_identities_public': identities_public,
                           'email_voters': VOTERS_EMAIL,
                           'can_send_emails': can_send_emails,
                           'email_disabled_reason': email_disabled_reason,
@@ -1589,9 +1637,15 @@ def voters_download_csv(request, election):
   
   user = get_user(request)
   admin_p = user_can_admin_election(user, election)
+  identities_public, _ = election.voter_identities_public()
   
   # Get all voters (no pagination for CSV export)
-  order_by = 'alias' if election.use_voter_aliases else 'user__user_id'
+  if election.use_voter_aliases:
+    order_by = 'alias'
+  elif not identities_public:
+    order_by = 'uuid'
+  else:
+    order_by = 'user__user_id'
   voters = Voter.objects.filter(election=election).order_by(order_by).defer('vote')
   
   # Apply search filter if provided
@@ -1599,7 +1653,12 @@ def voters_download_csv(request, election):
   if q:
     from django.db.models import Q
     
-    if admin_p:
+    if not identities_public:
+      query = Q(vote_hash__icontains=q)
+      if election.use_voter_aliases:
+        query |= Q(alias__icontains=q)
+      voters = voters.filter(query)
+    elif admin_p:
       # Admins can search all fields
       query = Q(voter_name__icontains=q) | Q(voter_email__icontains=q) | Q(voter_login_id__icontains=q)
       if election.use_voter_aliases:
@@ -1618,18 +1677,21 @@ def voters_download_csv(request, election):
   
   # Write headers based on what's visible to the user
   headers = []
-  if admin_p:
-    headers.extend(['Login', 'Email Address'])
-  
-  if admin_p or not election.use_voter_aliases:
-    headers.append('Name')
-    headers.append('Voter Type')
+  if identities_public:
+    if admin_p:
+      headers.extend(['Login', 'Email Address'])
+    if admin_p or not election.use_voter_aliases:
+      headers.append('Name')
+      headers.append('Voter Type')
+  elif not election.use_voter_aliases:
+    headers.append('Voter UUID')
   
   if election.use_voter_aliases:
     headers.append('Alias')
   
   headers.append('Smart Ballot Tracker')
-  headers.append('Vote Cast At')
+  if identities_public:
+    headers.append('Vote Cast At')
   
   writer.writerow(headers)
   
@@ -1637,19 +1699,22 @@ def voters_download_csv(request, election):
   for voter in voters:
     row = []
     
-    if admin_p:
-      row.append(voter.voter_login_id)
-      row.append(voter.voter_email)
-    
-    if admin_p or not election.use_voter_aliases:
-      row.append(voter.name)
-      row.append(voter.voter_type)
+    if identities_public:
+      if admin_p:
+        row.append(voter.voter_login_id)
+        row.append(voter.voter_email)
+      if admin_p or not election.use_voter_aliases:
+        row.append(voter.name)
+        row.append(voter.voter_type)
+    elif not election.use_voter_aliases:
+      row.append(voter.uuid)
     
     if election.use_voter_aliases:
       row.append(voter.alias)
     
     row.append(voter.vote_hash if voter.vote_hash else '')
-    row.append(voter.cast_at.strftime('%Y-%m-%d %H:%M:%S') if voter.cast_at else '')
+    if identities_public:
+      row.append(voter.cast_at.strftime('%Y-%m-%d %H:%M:%S') if voter.cast_at else '')
     
     writer.writerow(row)
   
@@ -1676,11 +1741,20 @@ def election_log_download_csv(request, election):
   # Write header row
   writer.writerow(['Timestamp', 'Event'])
 
+  identities_public, _ = election.voter_identities_public()
+
   # Write log entries
   for log in logs:
+    event_text = log.log
+    if not identities_public and event_text.startswith('Voter '):
+      event_text = re.sub(
+          r'^Voter .+?( (?:and their vote were )?removed after election was frozen)$',
+          r'Voter [redacted]\1',
+          event_text,
+      )
     writer.writerow([
       log.at.strftime('%Y-%m-%d %H:%M:%S') if log.at else '',
-      log.log
+      event_text
     ])
 
   return response
@@ -1730,9 +1804,9 @@ def voters_upload(request, election):
   voter_type, voter_id, optional_additional_params (e.g. email, name)
   """
 
-  # don't allow voter upload when election is tallied
+  # don't allow voter upload when election is tallied or closed past privacy cutoff
   can_upload, reason = election.can_modify_voters()
-  if not can_upload:
+  if not can_upload or not election.voter_identities_public()[0] or not election.ballot_ciphertexts_public()[0]:
     raise PermissionDenied()
 
   if request.method == "GET":
@@ -1809,9 +1883,12 @@ def voters_email(request, election):
   if not template in [t[0] for t in TEMPLATES]:
     raise Exception("bad template")
 
-  voter_id = request.GET.get('voter_id', None)
+  identities_public, identities_reason = election.voter_identities_public()
+  voter_id = request.GET.get('voter_id', None) or request.POST.get('voter_id', None)
 
   if voter_id:
+    if not identities_public:
+      return HttpResponseForbidden(identities_reason)
     voter = Voter.get_by_election_and_voter_id(election, voter_id)
     if not voter:
       raise Exception("Voter not found")
@@ -1822,7 +1899,7 @@ def voters_email(request, election):
   election_vote_url = get_election_govote_url(election)
 
   # the preview shows how a voter logs in; the election may have no voters yet
-  sample_voter = voter or election.voter_set.first()
+  sample_voter = voter or (election.voter_set.first() if identities_public else None)
 
   default_subject = render_text_template('email/%s_subject.txt' % template, {
       'custom_subject': "<SUBJECT>"
@@ -1898,7 +1975,9 @@ def voter_list(request, election):
   limit = int(request.GET.get('limit', 500))
   if limit > 500: limit = 500
     
-  voters = Voter.get_by_election(election, order_by='uuid', after=request.GET.get('after',None), limit= limit)
+  voters = list(Voter.get_by_election(election, order_by='uuid', after=request.GET.get('after',None), limit= limit))
+  for v in voters:
+    v.election = election
   return [v.ld_object.toDict() for v in voters]
   
 @election_view()
@@ -1910,6 +1989,7 @@ def one_voter(request, election, voter_uuid):
   voter = Voter.get_by_election_and_uuid(election, voter_uuid)
   if not voter:
     raise Http404
+  voter.election = election
   return voter.toJSONDict()  
 
 @election_view()
@@ -1918,8 +1998,15 @@ def voter_votes(request, election, voter_uuid):
   """
   all cast votes by a voter
   """
+  allowed, reason = election.ballot_ciphertexts_public()
+  if not allowed:
+    return HttpResponseForbidden(reason)
   voter = Voter.get_by_election_and_uuid(election, voter_uuid)
+  if voter:
+    voter.election = election
   votes = CastVote.get_by_voter(voter)
+  for cv in votes:
+    cv.voter = voter
   return [v.toJSONDict()  for v in votes]
 
 @election_view()
@@ -1928,7 +2015,12 @@ def voter_last_vote(request, election, voter_uuid):
   """
   all cast votes by a voter
   """
+  allowed, reason = election.ballot_ciphertexts_public()
+  if not allowed:
+    return HttpResponseForbidden(reason)
   voter = Voter.get_by_election_and_uuid(election, voter_uuid)
+  if voter:
+    voter.election = election
   return voter.last_cast_vote().toJSONDict()
 
 ##
@@ -1963,7 +2055,9 @@ def ballot_list(request, election):
     if after is None:
       return HttpResponseBadRequest("after must be a timestamp like 2017-10-17 05:08:27.938681")
 
-  voters = Voter.get_by_election(election, cast=True, order_by='cast_at', limit=limit, after=after)
+  voters = list(Voter.get_by_election(election, cast=True, order_by='cast_at', limit=limit, after=after))
+  for v in voters:
+    v.election = election
 
   # we explicitly cast this to a short cast vote
   return [v.last_cast_vote().ld_object.short.toDict(complete=True) for v in voters]
