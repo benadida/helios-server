@@ -511,7 +511,6 @@ class Election(HeliosModel):
         self.voting_ended_at,
         self.tallies_combined_at,
         self.tallying_finished_at,
-        self.result_released_at,
     ):
       if ts is not None:
         candidates.append(ts)
@@ -522,6 +521,9 @@ class Election(HeliosModel):
 
     if not candidates and self.encrypted_tally:
       candidates.append(self.created_at)
+
+    if self.result_released_at is not None:
+      candidates.append(self.result_released_at)
 
     if not candidates:
       return None

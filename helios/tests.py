@@ -5225,13 +5225,45 @@ class LegacyClosedElectionProtectionTests(WebTest):
         upload_get = self.client.get(f"/helios/elections/{self.election.uuid}/voters/upload")
         self.assertStatusCode(upload_get, 403)
 
-        # L1: /log/download-csv redacts deleted voter identities once identities are withheld
+        # L1: /log/download-csv redacts deleted voter identities (including spaces) once identities are withheld
         self.election.append_log("Voter password/alice@example.com and their vote were removed after election was frozen")
+        self.election.append_log("Voter ldap/Alice Smith removed after election was frozen")
+        self.election.append_log("Voter file added")
         log_resp = self.client.get(f"/helios/elections/{self.election.uuid}/log/download-csv")
         self.assertStatusCode(log_resp, 200)
         log_csv = log_resp.content.decode('utf-8')
         self.assertNotIn('alice@example.com', log_csv)
-        self.assertIn('Voter [redacted] and their vote were removed', log_csv)
+        self.assertNotIn('Alice', log_csv)
+        self.assertNotIn('Smith', log_csv)
+        self.assertIn('Voter [redacted] and their vote were removed after election was frozen', log_csv)
+        self.assertIn('Voter [redacted] removed after election was frozen', log_csv)
+        self.assertIn('Voter file added', log_csv)
+
+        # Fallback: encrypted_tally with no pre-release closure timestamps keeps created_at even after result_released_at
+        old_created = datetime.datetime.utcnow() - datetime.timedelta(days=365)
+        models.Election.objects.filter(pk=self.election.pk).update(created_at=old_created)
+        self.election.refresh_from_db()
+        self.election.voting_ends_at = None
+        self.election.voting_extended_until = None
+        self.election.voting_ended_at = None
+        self.election.tallying_started_at = None
+        self.election.result = [[1, 0]]
+        self.election.result_released_at = None
+        self.election.save()
+        self.election.compute_tally()
+        self.election.refresh_from_db()
+        self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+        self.assertFalse(self.election.voter_identities_public()[0])
+
+        fallback_release_resp = self.client.post(
+            f"/helios/elections/{self.election.uuid}/release_result",
+            {'csrf_token': csrf},
+        )
+        self.assertStatusCode(fallback_release_resp, 302)
+        self.election.refresh_from_db()
+        self.assertIsNotNone(self.election.result_released_at)
+        self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+        self.assertFalse(self.election.voter_identities_public()[0])
 
         # L4: Bulk /voters/email preview does not leak first voter's voter_type
         bulk_email_resp = self.client.get(f"/helios/elections/{self.election.uuid}/voters/email")

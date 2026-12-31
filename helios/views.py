@@ -1747,7 +1747,11 @@ def election_log_download_csv(request, election):
   for log in logs:
     event_text = log.log
     if not identities_public and event_text.startswith('Voter '):
-      event_text = re.sub(r'^Voter \S+ ', 'Voter [redacted] ', event_text)
+      event_text = re.sub(
+          r'^Voter .+?( (?:and their vote were )?removed after election was frozen)$',
+          r'Voter [redacted]\1',
+          event_text,
+      )
     writer.writerow([
       log.at.strftime('%Y-%m-%d %H:%M:%S') if log.at else '',
       event_text
