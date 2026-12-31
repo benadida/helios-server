@@ -32,6 +32,16 @@ class Election(LDObject):
 
 class Voter(LDObject):
     FIELDS = ['election_uuid', 'uuid', 'voter_type', 'voter_id_hash', 'name']
+    ALIASED_VOTER_FIELDS = ['election_uuid', 'uuid', 'alias']
+    REDACTED_VOTER_FIELDS = ['election_uuid', 'uuid']
+
+    def toDict(self, complete=False):
+        if self.wrapped_obj.alias is not None:
+            return super(Voter, self).toDict(self.ALIASED_VOTER_FIELDS, complete=complete)
+        elif not self.wrapped_obj.election.voter_identities_public()[0]:
+            return super(Voter, self).toDict(self.REDACTED_VOTER_FIELDS, complete=complete)
+        else:
+            return super(Voter, self).toDict(complete=complete)
 
 class EncryptedAnswer(LDObject):
     FIELDS = ['choices', 'individual_proofs', 'overall_proof', 'randomness', 'answer']

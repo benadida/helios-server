@@ -8,17 +8,23 @@ Fingerprint: <tt>{{cast_vote.vote_hash}}</tt><br />
 by <b><u>
 {% if the_voter.alias %}
 {{the_voter.alias}}
-{% else %}
+{% elif voter_identities_public %}
 {{the_voter.name}}
+{% else %}
+<tt>{{the_voter.uuid}}</tt>
 {% endif %}
 </u></b>
 <br /><br />
+{% if ballot_ciphertexts_public %}
 <a href="#" onclick="$('#castvote_content').slideToggle(250); return false;">details</a><br /><br />
 <div style="display:none;" id="castvote_content">
 <textarea cols="100" rows="10">
 {{vote_content}}
 </textarea>
 </div>
+{% else %}
+<p><em>Individual ballot ciphertexts are no longer available for this closed election.</em></p>
+{% endif %}
 <br /><br />
 
 

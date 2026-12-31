@@ -133,8 +133,13 @@ Voters {{voters_page.start_index}} - {{voters_page.end_index}} (of {{total_voter
 <a href="{% url "election@voters@list-pretty" election.uuid %}?page={{voters_page.next_page_number}}&limit={{limit}}&q={{q|urlencode}}">next {{limit}}</a> &nbsp;&nbsp;
 {% endif %}
 
+{% if not voter_identities_public %}
+<p><em>Voter identities are no longer displayed for this closed election.</em></p>
+{% endif %}
+
 <table class="pretty">
 <tr>
+{% if voter_identities_public %}
 {% if admin_p or not election.use_voter_aliases %}
 {% if admin_p %}
 <th style="width: 80px;">Actions</th>
@@ -143,14 +148,18 @@ Voters {{voters_page.start_index}} - {{voters_page.end_index}} (of {{total_voter
 {% endif %}
 <th>Name</th>
 {% endif %}
+{% endif %}
 
 {% if election.use_voter_aliases %}
 <th>Alias</th>
+{% elif not voter_identities_public %}
+<th>Voter</th>
 {% endif %}
 <th>Smart Ballot Tracker</th>
 </tr>
 {% for voter in voters %}
 <tr>
+{% if voter_identities_public %}
 {% if admin_p or not election.use_voter_aliases %}
 {% if admin_p %}
 <td style="white-space: nowrap;">
@@ -168,8 +177,11 @@ Voters {{voters_page.start_index}} - {{voters_page.end_index}} (of {{total_voter
 {% endif %}
 <td><img class="small-logo" src="/static/auth/login-icons/{{voter.voter_type}}.png" alt="{{voter.voter_type}}" /> {{voter.name}}</td>
 {% endif %}
+{% endif %}
 {% if election.use_voter_aliases %}
 <td>{{voter.alias}}</td>
+{% elif not voter_identities_public %}
+<td><tt>{{voter.uuid}}</tt></td>
 {% endif %}
 <td><tt style="font-size: 1.4em;">{% if voter.vote_hash %}{{voter.vote_hash}} <span style="font-size:0.8em;"><!-- no link for now --></span>{% else %}&mdash;{% endif %}</tt></td>
 </tr>

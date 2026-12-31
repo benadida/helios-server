@@ -487,6 +487,71 @@ class Election(HeliosModel):
 
     return (True, None)
 
+  LEGACY_CRYPTO_DATATYPES = ('legacy/Election', '2011/01/Election')
+
+  def is_legacy_crypto(self):
+    return self.datatype in self.LEGACY_CRYPTO_DATATYPES
+
+  def _legacy_closed_at(self, now):
+    """
+    Return the UTC timestamp at which this election closed, or None if it has not closed.
+    Requires frozen_at so unfrozen drafts with stale scheduled dates are never treated as closed.
+    Prefers result_released_at so the post-election audit window always runs from result release.
+    Does not use archived_at, which is a reversible admin toggle that does not close voting.
+    """
+    if not self.frozen_at:
+      return None
+    if self.result_released_at:
+      return self.result_released_at
+    if self.tallies_combined_at or self.tallying_finished_at or self.tallying_started_at or self.voting_ended_at:
+      return (
+          self.tallies_combined_at
+          or self.tallying_finished_at
+          or self.tallying_started_at
+          or self.voting_ended_at
+      )
+    scheduled_end = self.voting_extended_until or self.voting_ends_at
+    if scheduled_end is not None and now >= scheduled_end:
+      return scheduled_end
+    if self.encrypted_tally:
+      return self.created_at
+    return None
+
+  def _past_legacy_closure_cutoff(self, cutoff_days):
+    if not self.is_legacy_crypto() or cutoff_days is None:
+      return False
+    now = datetime.datetime.utcnow()
+    closed_at = self._legacy_closed_at(now)
+    if closed_at is None:
+      return False
+    return closed_at <= now - datetime.timedelta(days=cutoff_days)
+
+  def ballot_ciphertexts_public(self):
+    """
+    Check if individual cast ballot ciphertexts may be served.
+    Returns (allowed: bool, reason: str|None). Applies to all users, including admins.
+    """
+    days = settings.HELIOS_LEGACY_BALLOT_CIPHERTEXT_CUTOFF_DAYS
+    if self._past_legacy_closure_cutoff(days):
+      return (
+          False,
+          f"Individual ballot ciphertexts are no longer available more than {days} day{'s' if days != 1 else ''} after a closed legacy election",
+      )
+    return (True, None)
+
+  def voter_identities_public(self):
+    """
+    Check if voter identities (name, login, email, voter_id_hash) may be served.
+    Returns (allowed: bool, reason: str|None). Applies to all users, including admins.
+    """
+    days = settings.HELIOS_LEGACY_VOTER_IDENTITY_CUTOFF_DAYS
+    if self._past_legacy_closure_cutoff(days):
+      return (
+          False,
+          f"Voter identities are no longer available more than {days} day{'s' if days != 1 else ''} after a closed legacy election",
+      )
+    return (True, None)
+
   def can_modify_voters(self):
     """
     Check if voter modifications (uploads, deletions) are allowed for this election.
@@ -536,7 +601,7 @@ class Election(HeliosModel):
     """
     release the result that should already be computed
     """
-    if not self.has_complete_result:
+    if not self.has_complete_result or self.result_released_at:
       return
 
     self.result_released_at = datetime.datetime.utcnow()

@@ -328,7 +328,11 @@ Anyone can vote in this election.
 {% if election.voting_has_stopped %}
 <p style="font-size: 1.2em;">
 {% if election.result %}
+{% if ballot_ciphertexts_public %}
 verify <a target="_blank" href="/verifier/verify.html?election_url={% url "election@home" election.uuid %}">election tally</a>.
+{% else %}
+individual ballot ciphertexts are no longer available for this closed election.
+{% endif %}
 {% endif %}
 
 review the <a href="{{vote_url}}">voting booth</a>.

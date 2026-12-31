@@ -212,7 +212,8 @@ class LDObject(object):
 
         return val
 
-    toJSONDict = toDict
+    def toJSONDict(self, *args, **kwargs):
+        return self.toDict(*args, **kwargs)
 
     @classmethod
     def fromDict(cls, d, type_hint=None):
