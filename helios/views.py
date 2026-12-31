@@ -1374,6 +1374,13 @@ def one_election_compute_tally(request, election):
   if not _check_election_tally_type(election):
     return HttpResponseRedirect(settings.SECURE_URL_HOST + reverse(url_names.election.ELECTION_VIEW,args=[election.election_id]))
 
+  if (
+      election.result_released_at
+      or not election.ballot_ciphertexts_public()[0]
+      or not election.voter_identities_public()[0]
+  ):
+    return HttpResponseForbidden("Tallying can no longer be started for this closed election.")
+
   num_pending_votes = election.num_pending_votes
 
   if request.method == "GET":
@@ -1391,10 +1398,12 @@ def one_election_compute_tally(request, election):
       'num_pending_votes': num_pending_votes
     })
 
+  now = datetime.datetime.utcnow()
   if not election.voting_ended_at:
-    election.voting_ended_at = datetime.datetime.utcnow()
+    election.voting_ended_at = now
 
-  election.tallying_started_at = datetime.datetime.utcnow()
+  if not election.tallying_started_at:
+    election.tallying_started_at = now
   with transaction.atomic():
     election.save()
     tasks.election_compute_tally.enqueue(election_id = election.id)

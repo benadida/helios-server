@@ -47,6 +47,7 @@ Closure timestamp priority (`Election._legacy_closed_at`):
   - `/v/<vote_tinyhash>` and `/vh/<vote_hash>` show `alias` or `voter.uuid` instead of `voter.name`.
 - **Admin bypasses closed:**
   - Re-POSTing `/release_result` returns `403` once `result_released_at` is set (preventing clock resets).
+  - `/compute_tally` returns `403` once results are released or either cutoff has passed, and preserves an existing `tallying_started_at` instead of resetting it.
   - `/voters/email?voter_id=...` returns `403` once identities are withheld (preventing a login/name oracle); bulk email is unaffected.
   - `/extend` and `/voters/<uuid>/delete` return `403` once closed past cutoff.
 

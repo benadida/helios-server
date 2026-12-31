@@ -4860,6 +4860,7 @@ class LegacyClosedElectionProtectionTests(WebTest):
             vote=ev,
             vote_hash=vote_hash,
             cast_at=datetime.datetime.utcnow(),
+            verified_at=datetime.datetime.utcnow(),
         )
         self.voter_a.vote = ev
         self.voter_a.vote_hash = vote_hash
@@ -5132,6 +5133,42 @@ class LegacyClosedElectionProtectionTests(WebTest):
         )
         self.assertStatusCode(delete_resp, 403)
         self.assertTrue(models.Voter.objects.filter(pk=self.voter_a.pk).exists())
+
+        # /compute_tally cannot reopen gates on an election closed by schedule past cutoff
+        tally_sched_resp = self.client.post(
+            f"/helios/elections/{self.election.uuid}/compute_tally",
+            {'csrf_token': csrf},
+        )
+        self.assertStatusCode(tally_sched_resp, 403)
+        self.election.refresh_from_db()
+        self.assertIsNone(self.election.tallying_started_at)
+        self.assertFalse(self.election.ballot_ciphertexts_public()[0])
+        self.assertFalse(self.election.voter_identities_public()[0])
+
+        # /compute_tally cannot reset an old tallying_started_at past cutoff
+        old_tally_start = datetime.datetime.utcnow() - datetime.timedelta(days=10)
+        self.election.voting_ends_at = None
+        self.election.tallying_started_at = old_tally_start
+        self.election.save()
+        tally_old_resp = self.client.post(
+            f"/helios/elections/{self.election.uuid}/compute_tally",
+            {'csrf_token': csrf},
+        )
+        self.assertStatusCode(tally_old_resp, 403)
+        self.election.refresh_from_db()
+        self.assertEqual(self.election.tallying_started_at, old_tally_start)
+
+        # Within the window, re-POSTing /compute_tally preserves existing tallying_started_at instead of resetting it
+        recent_tally_start = datetime.datetime.utcnow() - datetime.timedelta(days=3)
+        self.election.tallying_started_at = recent_tally_start
+        self.election.save()
+        tally_recent_resp = self.client.post(
+            f"/helios/elections/{self.election.uuid}/compute_tally",
+            {'csrf_token': csrf},
+        )
+        self.assertStatusCode(tally_recent_resp, 302)
+        self.election.refresh_from_db()
+        self.assertEqual(self.election.tallying_started_at, recent_tally_start)
 
     def test_unfrozen_draft_with_stale_voting_ends_at_is_not_gated(self):
         # M2: An unfrozen draft with a past scheduled end date must not hide voters from the admin
