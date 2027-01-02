@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -66,6 +67,25 @@ function runManage(args, env) {
   });
 }
 
+async function stopServer(proc, graceMs = 5000) {
+  if (!proc?.pid || proc.exitCode !== null || proc.signalCode !== null) return;
+  const exited = once(proc, 'exit');
+  const signalGroup = (sig) => {
+    try {
+      process.kill(-proc.pid, sig);
+    } catch (err) {
+      if (err.code !== 'ESRCH') throw err;
+    }
+  };
+  signalGroup('SIGTERM');
+  const timer = setTimeout(() => signalGroup('SIGKILL'), graceMs);
+  try {
+    await exited;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function withLiveServer(datatype, fn) {
   const dbName = `helios_e2e_${process.pid}_${Date.now()}`;
   const port = await getFreePort();
@@ -93,7 +113,7 @@ async function withLiveServer(datatype, fn) {
     serverProc = spawn(
       'uv',
       ['run', 'python', 'manage.py', 'runserver', `127.0.0.1:${port}`, '--noreload'],
-      { cwd: repoRoot, env, stdio: ['ignore', 'pipe', 'pipe'] }
+      { cwd: repoRoot, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true }
     );
     serverProc.stdout.on('data', (d) => { serverLogs += d.toString(); });
     serverProc.stderr.on('data', (d) => { serverLogs += d.toString(); });
@@ -115,11 +135,7 @@ async function withLiveServer(datatype, fn) {
     console.error('--- Django server logs ---\n' + serverLogs.slice(-4000));
     throw err;
   } finally {
-    if (serverProc && !serverProc.killed) {
-      serverProc.kill('SIGTERM');
-      await new Promise((r) => setTimeout(r, 400));
-      if (!serverProc.killed) serverProc.kill('SIGKILL');
-    }
+    await stopServer(serverProc);
     try {
       execFileSync('dropdb', ['--if-exists', '--force', dbName], { stdio: 'pipe' });
     } catch {
