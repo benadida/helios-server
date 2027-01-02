@@ -1139,3 +1139,80 @@ class ECElectionBlackboxTests(TestCase):
         self.assertEqual(tr_resp.json()[0]['public_key']['curve'], curve)
         self.assertEqual(tr_resp.json()[0]['pok']['commitment'], '')
 
+  def test_non_canonical_ec_ballot_submissions_rejected(self):
+    """EC /cast_confirm rejects non-canonical ballot encodings instead of silently re-hashing."""
+    user = auth_models.User.objects.get(user_id='ben@adida.net', user_type='google')
+
+    def _login():
+      session = self.client.session
+      session['user'] = {'type': user.user_type, 'user_id': user.user_id}
+      session['csrf_token'] = 'bb-csrf'
+      session.save()
+
+    with override_settings(HELIOS_DEFAULT_ELECTION_DATATYPE='2026/p384/Election'):
+      _login()
+      resp = self.client.post('/helios/elections/new', {
+        'short_name': 'ec-canonical-check',
+        'name': 'Canonical Check',
+        'description': 'Desc',
+        'election_type': 'election',
+        'use_voter_aliases': '0',
+        'use_advanced_audit_features': '1',
+        'private_p': 'False',
+        'csrf_token': 'bb-csrf',
+      })
+      self.assertEqual(resp.status_code, 302)
+      el = models.Election.objects.get(short_name='ec-canonical-check')
+      self.client.post('/helios/elections/%s/save_questions' % el.uuid, {
+        'questions_json': utils.to_json(sample_questions()),
+        'csrf_token': 'bb-csrf',
+      })
+      self.client.post('/helios/elections/%s/voters/eligibility' % el.uuid, {
+        'eligibility': 'openreg',
+        'csrf_token': 'bb-csrf',
+      })
+      self.client.post('/helios/elections/%s/freeze' % el.uuid, {'csrf_token': 'bb-csrf'})
+      el.refresh_from_db()
+
+      ev = homomorphic.EncryptedVote.fromElectionAndAnswers(el, [[1], [0]])
+      ev_dict = ev.ld_object.toDict(complete=True)
+      canonical = json.dumps(ev_dict, sort_keys=True, separators=(',', ':'))
+
+      # Construct non-canonical variants of the same valid EC ballot
+      spaced = json.dumps(ev_dict, sort_keys=True)  # Python default ", " and ": "
+      unsorted = json.dumps(
+        {'election_uuid': ev_dict['election_uuid'], 'answers': ev_dict['answers'], 'election_hash': ev_dict['election_hash']},
+        separators=(',', ':'),
+      )
+      extra_key_dict = dict(ev_dict, extra='ignored')
+      extra_key = json.dumps(extra_key_dict, sort_keys=True, separators=(',', ':'))
+      trailing_newline = canonical + '\n'
+      duplicate_key = canonical[:-1] + ',"election_uuid":' + json.dumps(ev_dict['election_uuid']) + '}'
+
+      for label, bad_payload in [
+        ('spaced', spaced),
+        ('unsorted', unsorted),
+        ('extra_key', extra_key),
+        ('trailing_newline', trailing_newline),
+        ('duplicate_key', duplicate_key),
+      ]:
+        with self.subTest(variant=label):
+          _login()
+          cast_resp = self.client.post('/helios/elections/%s/cast' % el.uuid, {'encrypted_vote': bad_payload})
+          self.assertEqual(cast_resp.status_code, 302)
+          confirm_get = self.client.get('/helios/elections/%s/cast_confirm' % el.uuid)
+          self.assertEqual(confirm_get.status_code, 400)
+          self.assertNotIn('encrypted_vote', self.client.session)
+          self.assertEqual(models.CastVote.objects.filter(voter__election=el).count(), 0)
+
+      # Canonical form succeeds and stores the exact raw-byte tracker
+      _login()
+      cast_resp = self.client.post('/helios/elections/%s/cast' % el.uuid, {'encrypted_vote': canonical})
+      self.assertEqual(cast_resp.status_code, 302)
+      confirm_get = self.client.get('/helios/elections/%s/cast_confirm' % el.uuid)
+      self.assertEqual(confirm_get.status_code, 200)
+      confirm_post = self.client.post('/helios/elections/%s/cast_confirm' % el.uuid, {'csrf_token': 'bb-csrf'})
+      self.assertEqual(confirm_post.status_code, 302)
+      cv = models.CastVote.objects.get(voter__election=el)
+      self.assertEqual(cv.vote_hash, crypto_utils.hash_b64(canonical))
+

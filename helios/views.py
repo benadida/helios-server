@@ -738,6 +738,14 @@ def _validate_ec_ballot_shape(parsed_vote, election):
       raise ValueError("overall_proof mismatch")
 
 
+def _canonical_ec_ballot_json(ld_vote):
+  """
+  The single accepted wire encoding of an EC ballot: compact, sorted-key JSON,
+  byte-identical to the booth's HELIOS_EC.compactSortedJSON.
+  """
+  return json.dumps(ld_vote.toDict(complete=True), sort_keys=True, separators=(',', ':'))
+
+
 @election_view(frozen=True)
 def post_audited_ballot(request, election):
   if request.method == "POST":
@@ -753,7 +761,7 @@ def post_audited_ballot(request, election):
       except Exception:
         return HttpResponseBadRequest("Invalid audited ballot.")
       # Compact sorted-key JSON without randomness matches the booth's Smart Ballot Tracker
-      vote_hash = cryptoutils.hash_b64(json.dumps(ld_vote.toDict(complete=True), sort_keys=True, separators=(',', ':')))
+      vote_hash = cryptoutils.hash_b64(_canonical_ec_ballot_json(ld_vote))
     else:
       encrypted_vote = electionalgs.EncryptedVote.fromJSONDict(utils.from_json(raw_vote))
       vote_hash = encrypted_vote.get_hash()
@@ -962,9 +970,13 @@ def one_election_cast_confirm(request, election):
       ld_vote = datatypes.LDObject.fromDict(vote_json, type_hint=vote_datatype)
       if ld_vote is None:
         raise ValueError("empty encrypted vote")
+      # EC ballots must arrive in canonical compact sorted-key JSON so the raw-byte
+      # vote_fingerprint hashed above matches the tracker recomputed by verifiers.
+      if election.is_ec and encrypted_vote != _canonical_ec_ballot_json(ld_vote):
+        raise ValueError("non-canonical EC ballot encoding")
       vote = ld_vote.wrapped_obj
     except Exception:
-      logging.warning("discarding unparseable encrypted vote for election %s" % election.uuid)
+      logging.warning("discarding unparseable or non-canonical encrypted vote for election %s" % election.uuid)
       del request.session['encrypted_vote']
       return HttpResponseBadRequest("Your ballot could not be read, so it was not cast. Please return to the election and vote again.")
 
