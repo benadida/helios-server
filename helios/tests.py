@@ -161,6 +161,18 @@ class ElectionModelTests(TestCase):
         self.assertNotEqual(self.election.created_at, None)
         self.assertTrue(self.election.created_at < datetime.datetime.utcnow())
 
+    def test_save_questions_safely_rejects_malformed_questions(self):
+        good_q = {"answer_urls": ["https://example.com", None], "answers": ["a", "b"], "choice_type": "approval", "max": 1, "min": 0, "question": "w?", "result_type": "absolute", "short_name": "w?", "tally_type": "homomorphic"}
+        no_urls_q = dict(good_q, answer_urls=None)
+
+        # a null question (what the editor sends after a failed edit), missing answer_urls, or a non-list
+        for bad in ([good_q, None], [no_urls_q], {"a": good_q}, None):
+            self.assertFalse(self.election.save_questions_safely(bad))
+            self.assertEqual(self.election.questions, None)
+
+        self.assertTrue(self.election.save_questions_safely([good_q]))
+        self.assertEqual(self.election.questions, [good_q])
+
     def test_description_bleached(self):
         self.election.description = (
             '<h2>Board</h2><p onclick="x()">Read <a href="https://example.org" title="t" target="_blank">this</a>'

@@ -170,6 +170,8 @@
 
   function question_update(q_num, form) {
       var new_q = get_question_from_form(form);
+      if (!new_q)
+        return;
       QUESTIONS[q_num] = new_q;
       save_questions(refresh);
   }
