@@ -26,6 +26,7 @@
   <script language="javascript" src="js/jscrypto/helios.js"></script>-->
   
   <script language="javascript" src="js/20160507-helios-booth-compressed.js"></script>
+  <script language="javascript" src="js/ec-crypto.js"></script>
 </head>
 
 <body>
@@ -137,7 +138,8 @@ BOOTH.setup_workers = function(election_raw_json) {
           // this check ensures that race conditions
           // don't screw up votes.
           if (event.data.id == BOOTH.answer_timestamps[event.data.q_num]) {
-            BOOTH.encrypted_answers[event.data.q_num] = HELIOS.EncryptedAnswer.fromJSONObject(event.data.encrypted_answer, BOOTH.election);
+            var crypto_lib = (BOOTH.election && BOOTH.election.isEC) ? HELIOS_EC : HELIOS;
+            BOOTH.encrypted_answers[event.data.q_num] = crypto_lib.EncryptedAnswer.fromJSONObject(event.data.encrypted_answer, BOOTH.election);
             BOOTH.log("got encrypted answer " + event.data.q_num);
           } else {
             BOOTH.log("no way jose");
@@ -161,11 +163,18 @@ BOOTH.setup_election = function(raw_json, election_metadata) {
   // to compute the hash, not the JSON serialization in JavaScript.
   // the main reason for this is unicode representation: the Python approach
   // appears to be safer.
-  BOOTH.election = HELIOS.Election.fromJSONString(raw_json);
+  var parsed_election = JSON.parse(raw_json);
+  var is_ec = !!(parsed_election && parsed_election.curve);
+  if (is_ec && typeof HELIOS_EC === 'undefined') {
+    $('#election_div').html("<h3>Unsupported Browser</h3><p>This election requires elliptic-curve cryptography, which could not be loaded in your browser. Please upgrade to a modern browser and try again.</p>");
+    BOOTH.show($('#election_div'));
+    return false;
+  }
+  BOOTH.election = is_ec ? HELIOS_EC.Election.fromJSONString(raw_json) : HELIOS.Election.fromJSONString(raw_json);
 
   // FIXME: we shouldn't need to set both, but right now we are doing so
   // because different code uses each one. Bah. Need fixing.
-  BOOTH.election.hash = b64_sha256(raw_json);
+  BOOTH.election.hash = is_ec ? HELIOS_EC.hashB64(raw_json) : b64_sha256(raw_json);
   BOOTH.election.election_hash = BOOTH.election.hash
 
   // async?
@@ -377,7 +386,8 @@ BOOTH.load_and_setup_election = function(election_url) {
         // let's also get the metadata
         $.getJSON(election_url + "/meta", {}, function(election_metadata) {
           BOOTH.election_metadata = election_metadata;
-          BOOTH.setup_election(raw_json, election_metadata);
+          if (BOOTH.setup_election(raw_json, election_metadata) === false)
+            return;
           BOOTH.show_election();
           BOOTH.election_url = election_url;
         });
@@ -451,10 +461,11 @@ BOOTH.check_encryption_status = function() {
 
 BOOTH._after_ballot_encryption = function() {
     // if already serialized, use that, otherwise serialize
-    BOOTH.encrypted_vote_json = BOOTH.encrypted_ballot_serialized || JSON.stringify(BOOTH.encrypted_ballot.toJSONObject());
+    var is_ec = BOOTH.election && BOOTH.election.isEC;
+    BOOTH.encrypted_vote_json = BOOTH.encrypted_ballot_serialized || (is_ec ? HELIOS_EC.compactSortedJSON(BOOTH.encrypted_ballot.toJSONObject()) : JSON.stringify(BOOTH.encrypted_ballot.toJSONObject()));
 
     var do_hash = function() {
-       BOOTH.encrypted_ballot_hash = b64_sha256(BOOTH.encrypted_vote_json); // BOOTH.encrypted_ballot.get_hash();
+       BOOTH.encrypted_ballot_hash = is_ec ? HELIOS_EC.hashB64(BOOTH.encrypted_vote_json) : b64_sha256(BOOTH.encrypted_vote_json); // BOOTH.encrypted_ballot.get_hash();
        window.setTimeout(show_cast, 0);
     };
 
@@ -495,7 +506,8 @@ BOOTH.wait_for_ciphertexts = function() {
       return;
     }
 
-    BOOTH.encrypted_ballot = HELIOS.EncryptedVote.fromEncryptedAnswers(BOOTH.election, BOOTH.encrypted_answers);
+    var crypto_lib = (BOOTH.election && BOOTH.election.isEC) ? HELIOS_EC : HELIOS;
+    BOOTH.encrypted_ballot = crypto_lib.EncryptedVote.fromEncryptedAnswers(BOOTH.election, BOOTH.encrypted_answers);
 
     BOOTH._after_ballot_encryption();
 };
@@ -504,7 +516,8 @@ BOOTH.seal_ballot_raw = function() {
     if (BOOTH.synchronous) {
       BOOTH.progress = new UTILS.PROGRESS();
       var progress_interval = setInterval("BOOTH.check_encryption_status()", 500);
-      BOOTH.encrypted_ballot = new HELIOS.EncryptedVote(BOOTH.election, BOOTH.ballot.answers, BOOTH.progress);
+      var crypto_lib = (BOOTH.election && BOOTH.election.isEC) ? HELIOS_EC : HELIOS;
+      BOOTH.encrypted_ballot = new crypto_lib.EncryptedVote(BOOTH.election, BOOTH.ballot.answers, BOOTH.progress);
       clearInterval(progress_interval);
       BOOTH._after_ballot_encryption();
     } else {

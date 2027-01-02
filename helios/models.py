@@ -23,7 +23,7 @@ from helios.datatypes.djangofield import LDObjectField
 # useful stuff in helios_auth
 from helios_auth.jsonfield import JSONField
 from helios_auth.models import User, AUTH_SYSTEMS
-from .crypto import algs, electionalgs
+from .crypto import algs, ec as crypto_ec, electionalgs
 from .crypto.elgamal import Cryptosystem
 from .crypto.utils import random, hash_b64
 
@@ -65,9 +65,7 @@ class Election(HeliosModel):
 
   # keep track of the type and version of election, which will help dispatch to the right
   # code, both for crypto and serialization
-  # v3 and prior have a datatype of "legacy/Election"
-  # v3.1 will still use legacy/Election
-  # later versions, at some point will upgrade to "2011/01/Election"
+  # legacy elections have datatype "legacy/Election"; EC elections use "2026/p384/Election" or "2026/p521/Election"
   datatype = models.CharField(max_length=250, null=False, default="legacy/Election")
 
   short_name = models.CharField(max_length=100, unique=True)
@@ -83,8 +81,10 @@ class Election(HeliosModel):
 
   description = models.TextField()
   public_key = LDObjectField(type_hint = 'legacy/EGPublicKey',
+                             dynamic_type = True,
                              null=True)
   private_key = LDObjectField(type_hint = 'legacy/EGSecretKey',
+                              dynamic_type = True,
                               null=True)
 
   questions = LDObjectField(type_hint = 'legacy/Questions',
@@ -157,6 +157,7 @@ class Election(HeliosModel):
   # encrypted tally, each a JSON string
   # used only for homomorphic tallies
   encrypted_tally = LDObjectField(type_hint = 'legacy/Tally',
+                                  dynamic_type = True,
                                   null=True)
 
   # results of the election
@@ -179,6 +180,39 @@ class Election(HeliosModel):
 
   class Meta:
     app_label = 'helios'
+
+  @property
+  def curve(self):
+    return crypto_ec.curve_for_datatype(self.datatype)
+
+  @property
+  def is_ec(self):
+    return self.curve is not None
+
+  def compute_hash(self):
+    """Compute the election hash fresh, never from a stale cached LDObject."""
+    return datatypes.LDObject.instantiate(self).hash
+
+  def get_cryptosystem(self, legacy_params=None):
+    if self.is_ec:
+      return crypto_ec.ECCryptosystem(self.curve)
+    return legacy_params
+
+  def __init__(self, *args, **kwargs):
+    super(Election, self).__init__(*args, **kwargs)
+    # Read from __dict__ directly so .defer('datatype') / .only(...) never triggers an extra query.
+    self._loaded_datatype = self.__dict__.get('datatype') if self.pk is not None else None
+
+  def save(self, *args, **kwargs):
+    if self.pk is not None and not self._state.adding and 'datatype' in self.__dict__:
+      original = self._loaded_datatype
+      if original is None:
+        original = Election.objects_with_deleted.filter(pk=self.pk).values_list('datatype', flat=True).first()
+      if original is not None and original != self.datatype:
+        raise ValueError("Election datatype cannot be changed after creation (%r -> %r)" % (original, self.datatype))
+    super(Election, self).save(*args, **kwargs)
+    if 'datatype' in self.__dict__:
+      self._loaded_datatype = self.__dict__['datatype']
 
   # metadata for the election
   @property
@@ -487,7 +521,7 @@ class Election(HeliosModel):
 
     return (True, None)
 
-  LEGACY_CRYPTO_DATATYPES = ('legacy/Election', '2011/01/Election')
+  LEGACY_CRYPTO_DATATYPES = ('legacy/Election',)
 
   def is_legacy_crypto(self):
     return self.datatype in self.LEGACY_CRYPTO_DATATYPES
@@ -598,7 +632,11 @@ class Election(HeliosModel):
     # one transaction keeps the server-side cursor on one connection (needed under PgBouncer transaction pooling)
     with transaction.atomic():
       for voter in self.voter_set.exclude(vote=None).iterator(chunk_size=500):
-        tally.add_vote(voter.vote, verify_p=False)
+        # Reuse `self` instead of select_related('election') so we don't transfer
+        # and re-parse the election row for every voter.
+        voter.election = self
+        tally.add_vote_fast(voter.vote)
+    tally.finalize_tally()
 
     self.encrypted_tally = tally
     self.save(update_fields=['encrypted_tally'])
@@ -713,7 +751,11 @@ class Election(HeliosModel):
       for t in trustees[1:]:
         combined_pk = combined_pk * t.public_key
 
+      if self.is_ec:
+        combined_pk.validate()
+
       self.public_key = combined_pk
+      self.__dict__.pop('_ld_object', None)
 
       # log it
       self.append_log(ElectionLog.FROZEN)
@@ -737,12 +779,37 @@ class Election(HeliosModel):
     self.append_log(ElectionLog.UNDELETED)
     self.save()
 
-  def generate_trustee(self, params):
+  def generate_trustee(self, params=None):
     """
     generate a trustee including the secret key,
     thus a helios-based trustee
     :type params: Cryptosystem
     """
+    if self.is_ec:
+      if params is not None and getattr(params, 'is_ec', False):
+        if params.curve != self.curve:
+          raise ValueError("Cryptosystem curve %s does not match election curve %s" % (params.curve, self.curve))
+        cs = params
+      else:
+        cs = crypto_ec.ECCryptosystem(self.curve)
+      keypair = cs.generate_keypair()
+
+      trustee = Trustee(election = self)
+      trustee.uuid = str(uuid.uuid4())
+      trustee.name = settings.DEFAULT_FROM_NAME
+      trustee.email = settings.DEFAULT_FROM_EMAIL
+      trustee.public_key = keypair.pk
+      trustee.secret_key = keypair.sk
+
+      pk_datatype = self.datatype.replace('Election', 'EGPublicKey')
+      trustee.public_key_hash = datatypes.LDObject.instantiate(trustee.public_key, datatype=pk_datatype).hash
+      trustee.pok = trustee.secret_key.prove_sk(str(self.uuid), str(trustee.uuid))
+      trustee.save()
+      return
+
+    if getattr(params, 'is_ec', False):
+      raise ValueError("Cannot use EC cryptosystem for legacy election")
+
     # FIXME: generate the keypair
     keypair = params.generate_keypair()
 
@@ -776,7 +843,10 @@ class Election(HeliosModel):
     tally.init_election(self)
 
     trustee = self.get_helios_trustee()
-    factors, proof = tally.decryption_factors_and_proofs(trustee.secret_key)
+    if self.is_ec:
+      factors, proof = tally.decryption_factors_and_proofs(trustee.secret_key, election_hash=self.compute_hash())
+    else:
+      factors, proof = tally.decryption_factors_and_proofs(trustee.secret_key)
 
     trustee.decryption_factors = factors
     trustee.decryption_proofs = proof
@@ -1054,7 +1124,7 @@ class Voter(HeliosModel):
   alias = models.CharField(max_length = 100, null=True)
 
   # we keep a copy here for easy tallying
-  vote = LDObjectField(type_hint = 'legacy/EncryptedVote', null=True)
+  vote = LDObjectField(type_hint = 'legacy/EncryptedVote', dynamic_type = True, null=True)
   vote_hash = models.CharField(max_length = 100, null=True)
   cast_at = models.DateTimeField(auto_now_add=False, null=True)
 
@@ -1099,7 +1169,7 @@ class Voter(HeliosModel):
     """
     FIXME: review this for non-GAE?
     """
-    query = cls.objects.filter(election = election)
+    query = cls.objects.select_related('election', 'user').filter(election = election)
 
     # the boolean check is not stupid, this is ternary logic
     # none means don't care if it's cast or not
@@ -1240,7 +1310,7 @@ class CastVote(HeliosModel):
   voter = models.ForeignKey(Voter, on_delete=models.CASCADE)
 
   # the actual encrypted vote
-  vote = LDObjectField(type_hint = 'legacy/EncryptedVote')
+  vote = LDObjectField(type_hint = 'legacy/EncryptedVote', dynamic_type = True)
 
   # cache the hash of the vote
   vote_hash = models.CharField(max_length=100, db_index=True)
@@ -1313,7 +1383,7 @@ class CastVote(HeliosModel):
 
   @classmethod
   def get_by_voter(cls, voter):
-    return cls.objects.filter(voter = voter).order_by('-cast_at')
+    return cls.objects.select_related('voter', 'voter__election', 'voter__user').filter(voter = voter).order_by('-cast_at')
 
   def verify_and_store(self):
     # if it's quarantined, don't let this go through
@@ -1390,6 +1460,7 @@ class Trustee(HeliosModel):
 
   # public key
   public_key = LDObjectField(type_hint = 'legacy/EGPublicKey',
+                             dynamic_type = True,
                              null=True)
   public_key_hash = models.CharField(max_length=100)
 
@@ -1397,17 +1468,21 @@ class Trustee(HeliosModel):
   # if the secret key is present, this means
   # Helios is playing the role of the trustee.
   secret_key = LDObjectField(type_hint = 'legacy/EGSecretKey',
+                             dynamic_type = True,
                              null=True)
 
   # proof of knowledge of secret key
   pok = LDObjectField(type_hint = 'legacy/DLogProof',
+                      dynamic_type = True,
                       null=True)
 
   # decryption factors
   decryption_factors = LDObjectField(type_hint = datatypes.arrayOf(datatypes.arrayOf('core/BigInteger')),
+                                     dynamic_type = True,
                                      null=True)
 
   decryption_proofs = LDObjectField(type_hint = datatypes.arrayOf(datatypes.arrayOf('legacy/EGZKProof')),
+                                    dynamic_type = True,
                                     null=True)
 
   class Meta:
@@ -1427,7 +1502,7 @@ class Trustee(HeliosModel):
 
   @classmethod
   def get_by_election(cls, election):
-    return cls.objects.filter(election = election)
+    return cls.objects.select_related('election').filter(election = election)
 
   @classmethod
   def get_by_uuid(cls, uuid):
@@ -1452,6 +1527,11 @@ class Trustee(HeliosModel):
     """
     verify that the decryption proofs match the tally for the election
     """
+    if self.election.is_ec:
+      return self.election.encrypted_tally.verify_decryption_proofs(
+        self.decryption_factors, self.decryption_proofs, self.public_key,
+        election_hash=self.election.compute_hash()
+      )
     # verify_decryption_proofs(self, decryption_factors, decryption_proofs, public_key, challenge_generator):
     return self.election.encrypted_tally.verify_decryption_proofs(self.decryption_factors, self.decryption_proofs, self.public_key, algs.EG_fiatshamir_challenge_generator)
 

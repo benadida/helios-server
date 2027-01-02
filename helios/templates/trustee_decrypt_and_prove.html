@@ -3,6 +3,9 @@
 {% block content %}
 <script language="javascript">
 
+var ELECTION_CURVE = {% if election.is_ec %}"{{ election.curve }}"{% else %}null{% endif %};
+var ELECTION_HASH = "{{ election_hash }}";
+
 $(document).ready(function() {
     $('#result_div').hide();
     $('#waiting_div').hide();
@@ -12,25 +15,32 @@ $(document).ready(function() {
     
     BigInt.setup(function() {
         ELECTION_JSON = {{election.toJSON|safe}};
-        ELECTION_PK = ElGamal.PublicKey.fromJSONObject(ELECTION_JSON['public_key']);
-        TALLY = HELIOS.Tally.fromJSONObject({{election.encrypted_tally.toJSON|safe}}, ELECTION_PK);   
+        if (ELECTION_CURVE) {
+            ELECTION_PK = HELIOS_EC.ECPublicKey.fromJSONObject(ELECTION_JSON['public_key'], ELECTION_CURVE);
+            TALLY = HELIOS_EC.Tally.fromJSONObject({{election.encrypted_tally.toJSON|safe}}, ELECTION_PK);
+        } else {
+            ELECTION_PK = ElGamal.PublicKey.fromJSONObject(ELECTION_JSON['public_key']);
+            TALLY = HELIOS.Tally.fromJSONObject({{election.encrypted_tally.toJSON|safe}}, ELECTION_PK);
+        }
         $('#sk_section').show();
     });
 });
 
 
 function decrypt_and_prove_tally(tally, public_key, secret_key) {
-    // we need to keep track of the values of g^{voter_num} for decryption
-    var DISCRETE_LOGS = {};
-    var CURRENT_EXP = 0;
-    var CURRENT_RESULT = BigInt.ONE;
-    DISCRETE_LOGS[CURRENT_RESULT.toString()] = CURRENT_EXP;
-    
-    // go through the num_tallied
-    while (CURRENT_EXP < tally.num_tallied) {
-      CURRENT_EXP += 1;
-      CURRENT_RESULT = CURRENT_RESULT.multiply(public_key.g).mod(public_key.p);
-      DISCRETE_LOGS[CURRENT_RESULT.toString()] = CURRENT_EXP;      
+    if (!ELECTION_CURVE) {
+        // we need to keep track of the values of g^{voter_num} for decryption
+        var DISCRETE_LOGS = {};
+        var CURRENT_EXP = 0;
+        var CURRENT_RESULT = BigInt.ONE;
+        DISCRETE_LOGS[CURRENT_RESULT.toString()] = CURRENT_EXP;
+        
+        // go through the num_tallied
+        while (CURRENT_EXP < tally.num_tallied) {
+          CURRENT_EXP += 1;
+          CURRENT_RESULT = CURRENT_RESULT.multiply(public_key.g).mod(public_key.p);
+          DISCRETE_LOGS[CURRENT_RESULT.toString()] = CURRENT_EXP;      
+        }
     }
     
     // initialize the arrays
@@ -43,7 +53,12 @@ function decrypt_and_prove_tally(tally, public_key, secret_key) {
         decryption_proofs[q_num] = [];
 
         $(q_tally).each(function(choice_num, choice_tally) {
-           var one_choice_result = secret_key.decryptionFactorAndProof(choice_tally, ElGamal.fiatshamir_challenge_generator);
+           var one_choice_result;
+           if (ELECTION_CURVE) {
+               one_choice_result = secret_key.decryptionFactorAndProof(choice_tally, ELECTION_HASH, q_num, choice_num);
+           } else {
+               one_choice_result = secret_key.decryptionFactorAndProof(choice_tally, ElGamal.fiatshamir_challenge_generator);
+           }
            
            decryption_factors[q_num][choice_num] = one_choice_result.decryption_factor
            decryption_proofs[q_num][choice_num] = one_choice_result.decryption_proof;
@@ -54,6 +69,9 @@ function decrypt_and_prove_tally(tally, public_key, secret_key) {
 }
 
 function get_secret_key() {
+  if (ELECTION_CURVE) {
+      return HELIOS_EC.ECSecretKey.fromJSONObject($.secureEvalJSON($('#sk_textarea').val()), ELECTION_CURVE);
+  }
   return ElGamal.SecretKey.fromJSONObject($.secureEvalJSON($('#sk_textarea').val()));
 }
 

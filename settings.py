@@ -292,6 +292,15 @@ HELIOS_LEGACY_VOTER_IDENTITY_CUTOFF_DAYS = _parse_cutoff_days('HELIOS_LEGACY_VOT
 # are elections private by default?
 HELIOS_PRIVATE_DEFAULT = False
 
+# default cryptographic scheme / datatype for new and copied elections
+VALID_ELECTION_DATATYPES = ('legacy/Election', '2026/p384/Election', '2026/p521/Election')
+HELIOS_DEFAULT_ELECTION_DATATYPE = get_from_env('HELIOS_DEFAULT_ELECTION_DATATYPE', '2026/p384/Election')
+if HELIOS_DEFAULT_ELECTION_DATATYPE not in VALID_ELECTION_DATATYPES:
+    raise ValueError(
+        "Invalid HELIOS_DEFAULT_ELECTION_DATATYPE=%r; must be one of %r"
+        % (HELIOS_DEFAULT_ELECTION_DATATYPE, VALID_ELECTION_DATATYPES)
+    )
+
 # authentication systems enabled
 # AUTH_ENABLED_SYSTEMS = ['password','facebook', 'google', 'yahoo']
 AUTH_ENABLED_SYSTEMS = get_from_env('AUTH_ENABLED_SYSTEMS',

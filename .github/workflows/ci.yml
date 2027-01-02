@@ -59,3 +59,17 @@ jobs:
 
       - name: Run tests
         run: uv run python -Wall manage.py test -v 2 --settings=settings_ci
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run EC TypeScript and cross-language tests
+        working-directory: helios-ec-crypto
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm test
+          git diff --exit-code ../helios/media/helios/ec-crypto.js ../heliosbooth/js/ec-crypto.js ../heliosverifier/js/ec-crypto.js

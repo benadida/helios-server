@@ -7,6 +7,7 @@ Ben Adida (ben@adida.net)
 
 import base64
 import datetime
+import json
 import logging
 import os
 import re
@@ -30,7 +31,7 @@ from helios_auth.utils import same_site_path
 from . import datatypes
 from . import forms
 from . import tasks
-from .crypto import algs, electionalgs, elgamal
+from .crypto import algs, ec as crypto_ec, electionalgs, elgamal
 from .crypto import utils as cryptoutils
 from .models import User, Election, CastVote, Voter, VoterFile, Trustee, AuditedBallot, TallyDecryptionError
 from .security import (election_view, election_admin,
@@ -225,12 +226,13 @@ def election_new(request):
       
         # registration starts closed
         election_params['openreg'] = False
+        election_params['datatype'] = settings.HELIOS_DEFAULT_ELECTION_DATATYPE
 
         user = get_user(request)
         election_params['admin'] = user
         try:
           election = Election.objects.create(**election_params)
-          election.generate_trustee(ELGAMAL_PARAMS)
+          election.generate_trustee(election.get_cryptosystem(ELGAMAL_PARAMS))
           return HttpResponseRedirect(settings.SECURE_URL_HOST + reverse(url_names.election.ELECTION_VIEW, args=[election.uuid]))
         except IntegrityError:
           error = "An election with short name %s already exists" % election_params['short_name']
@@ -458,7 +460,7 @@ def new_trustee_helios(request, election):
   """
   check_csrf(request)
 
-  election.generate_trustee(ELGAMAL_PARAMS)
+  election.generate_trustee(election.get_cryptosystem(ELGAMAL_PARAMS))
   return HttpResponseRedirect(settings.SECURE_URL_HOST + reverse(url_names.election.ELECTION_TRUSTEES_VIEW, args=[election.uuid]))
   
 @election_admin(frozen=False)
@@ -654,13 +656,29 @@ def trustee_upload_pk(request, election, trustee):
       return HttpResponseForbidden("the election is frozen, so trustee keys can no longer be changed")
 
     # get the public key and the hash, and add it
-    public_key_and_proof = utils.from_json(request.POST['public_key_json'])
-    trustee.public_key = algs.EGPublicKey.fromJSONDict(public_key_and_proof['public_key'])
-    trustee.pok = algs.DLogProof.fromJSONDict(public_key_and_proof['pok'])
-    
-    # verify the pok
-    if not trustee.public_key.verify_sk_proof(trustee.pok, algs.DLog_challenge_generator):
-      raise Exception("bad pok for this public key")
+    try:
+      public_key_and_proof = utils.from_json(request.POST['public_key_json'])
+      if not isinstance(public_key_and_proof, dict):
+        raise ValueError("public_key_json must be a JSON object")
+      if election.is_ec:
+        trustee.public_key = crypto_ec.ECPublicKey.from_dict(
+          public_key_and_proof['public_key'], expected_curve=election.curve
+        )
+        trustee.pok = crypto_ec.ECDLogProof.from_dict(
+          public_key_and_proof['pok'], curve=election.curve
+        )
+        if not trustee.public_key.verify_sk_proof(trustee.pok, election_uuid=election.uuid, trustee_uuid=trustee.uuid):
+          raise ValueError("bad pok for this public key")
+      else:
+        trustee.public_key = algs.EGPublicKey.fromJSONDict(public_key_and_proof['public_key'])
+        trustee.pok = algs.DLogProof.fromJSONDict(public_key_and_proof['pok'])
+
+        # verify the pok
+        if not trustee.public_key.verify_sk_proof(trustee.pok, algs.DLog_challenge_generator):
+          raise ValueError("bad pok for this public key")
+    except Exception as e:
+      logging.warning("invalid trustee pk upload for trustee %s: %s: %s" % (trustee.uuid, type(e).__name__, e))
+      return HttpResponseBadRequest("Invalid public key or proof of knowledge.")
     
     trustee.public_key_hash = cryptoutils.hash_b64(utils.to_json(trustee.public_key.toJSONDict()))
 
@@ -696,12 +714,57 @@ def get_randomness(request, election):
     "randomness" : base64.b64encode(os.urandom(32)).decode('utf-8')
   }
 
+def _validate_ec_ballot_shape(parsed_vote, election):
+  """
+  Validate a parsed EC ballot dict's answer/choice/proof counts against election.questions
+  before decoding any curve points, preventing CPU exhaustion on oversized payloads.
+  """
+  if not isinstance(parsed_vote, dict) or not isinstance(parsed_vote.get('answers'), list):
+    raise ValueError("invalid ballot shape")
+  questions = election.questions or []
+  if len(parsed_vote['answers']) != len(questions):
+    raise ValueError("answer count mismatch")
+  for ans, q in zip(parsed_vote['answers'], questions):
+    if not isinstance(ans, dict):
+      raise ValueError("invalid answer")
+    choices = ans.get('choices')
+    ind_proofs = ans.get('individual_proofs')
+    num_answers = len(q['answers'])
+    if not isinstance(choices, list) or not isinstance(ind_proofs, list):
+      raise ValueError("invalid choices/proofs")
+    if len(choices) != num_answers or len(ind_proofs) != num_answers:
+      raise ValueError("choice count mismatch")
+    if (ans.get('overall_proof') is None) != (q['max'] is None):
+      raise ValueError("overall_proof mismatch")
+
+
+def _canonical_ec_ballot_json(ld_vote):
+  """
+  The single accepted wire encoding of an EC ballot: compact, sorted-key JSON,
+  byte-identical to the booth's HELIOS_EC.compactSortedJSON.
+  """
+  return json.dumps(ld_vote.toDict(complete=True), sort_keys=True, separators=(',', ':'))
+
+
 @election_view(frozen=True)
 def post_audited_ballot(request, election):
   if request.method == "POST":
     raw_vote = request.POST['audited_ballot']
-    encrypted_vote = electionalgs.EncryptedVote.fromJSONDict(utils.from_json(raw_vote))
-    vote_hash = encrypted_vote.get_hash()
+    if election.is_ec:
+      vote_datatype = election.datatype.replace('Election', 'EncryptedVote')
+      try:
+        parsed_vote = utils.from_json(raw_vote)
+        _validate_ec_ballot_shape(parsed_vote, election)
+        ld_vote = datatypes.LDObject.fromDict(parsed_vote, type_hint=vote_datatype)
+        if ld_vote is None:
+          raise ValueError("empty audited ballot")
+      except Exception:
+        return HttpResponseBadRequest("Invalid audited ballot.")
+      # Compact sorted-key JSON without randomness matches the booth's Smart Ballot Tracker
+      vote_hash = cryptoutils.hash_b64(_canonical_ec_ballot_json(ld_vote))
+    else:
+      encrypted_vote = electionalgs.EncryptedVote.fromJSONDict(utils.from_json(raw_vote))
+      vote_hash = encrypted_vote.get_hash()
     audited_ballot = AuditedBallot(raw_vote = raw_vote, vote_hash = vote_hash, election = election)
     audited_ballot.save()
     
@@ -897,16 +960,25 @@ def one_election_cast_confirm(request, election):
 
   # if this user is a voter, prepare some stuff
   if voter:
-    # a ballot that isn't valid JSON (corrupted or cut off on its way from the booth)
+    # a ballot that isn't valid JSON or doesn't decode cleanly under this election's scheme
     # can never be cast: drop it so the voter can vote again, instead of a 500
+    vote_datatype = election.datatype.replace('Election', 'EncryptedVote')
     try:
       vote_json = utils.from_json(encrypted_vote)
+      if election.is_ec:
+        _validate_ec_ballot_shape(vote_json, election)
+      ld_vote = datatypes.LDObject.fromDict(vote_json, type_hint=vote_datatype)
+      if ld_vote is None:
+        raise ValueError("empty encrypted vote")
+      # EC ballots must arrive in canonical compact sorted-key JSON so the raw-byte
+      # vote_fingerprint hashed above matches the tracker recomputed by verifiers.
+      if election.is_ec and encrypted_vote != _canonical_ec_ballot_json(ld_vote):
+        raise ValueError("non-canonical EC ballot encoding")
+      vote = ld_vote.wrapped_obj
     except Exception:
-      logging.warning("discarding unparseable encrypted vote for election %s" % election.uuid)
+      logging.warning("discarding unparseable or non-canonical encrypted vote for election %s" % election.uuid)
       del request.session['encrypted_vote']
       return HttpResponseBadRequest("Your ballot could not be read, so it was not cast. Please return to the election and vote again.")
-
-    vote = datatypes.LDObject.fromDict(vote_json, type_hint='legacy/EncryptedVote').wrapped_obj
 
     if 'HTTP_X_FORWARDED_FOR' in request.META:
       # HTTP_X_FORWARDED_FOR sometimes have a comma delimited list of IP addresses
@@ -1263,13 +1335,13 @@ def one_election_copy(request, election):
   check_csrf(request)
 
   # new short name by uuid, because it's easier and the user can change it.
-  new_uuid = uuid.uuid4()
+  new_uuid = str(uuid.uuid4())
   new_short_name = new_uuid
   
   new_election = Election.objects.create(
     admin = election.admin,
     uuid = new_uuid,
-    datatype = election.datatype,
+    datatype = settings.HELIOS_DEFAULT_ELECTION_DATATYPE,
     short_name = new_short_name,
     name = "Copy of " + election.name,
     election_type = election.election_type,
@@ -1289,7 +1361,7 @@ def one_election_copy(request, election):
   )
   
 
-  new_election.generate_trustee(ELGAMAL_PARAMS)
+  new_election.generate_trustee(new_election.get_cryptosystem(ELGAMAL_PARAMS))
   return HttpResponseRedirect(settings.SECURE_URL_HOST + reverse(url_names.election.ELECTION_VIEW, args=[new_election.uuid]))
 
 # changed from admin to view because 
@@ -1417,7 +1489,11 @@ def trustee_decrypt_and_prove(request, election, trustee):
   if not _check_election_tally_type(election) or election.encrypted_tally is None:
     return HttpResponseRedirect(settings.SECURE_URL_HOST + reverse(url_names.election.ELECTION_VIEW,args=[election.uuid]))
     
-  return render_template(request, 'trustee_decrypt_and_prove', {'election': election, 'trustee': trustee})
+  return render_template(request, 'trustee_decrypt_and_prove', {
+    'election': election,
+    'trustee': trustee,
+    'election_hash': election.compute_hash(),
+  })
   
 @trustee_check
 def trustee_upload_decryption(request, election, trustee):
@@ -1435,11 +1511,19 @@ def trustee_upload_decryption(request, election, trustee):
     factors_and_proofs = None
 
   try:
+    if election.is_ec:
+      prefix = election.datatype.rsplit('/', 1)[0]
+      factor_type = '%s/ECPoint' % prefix
+      proof_type = '%s/EGZKProof' % prefix
+    else:
+      factor_type = 'core/BigInteger'
+      proof_type = 'legacy/EGZKProof'
+
     # verify the decryption factors
-    trustee.decryption_factors = [[datatypes.LDObject.fromDict(factor, type_hint='core/BigInteger').wrapped_obj for factor in one_q_factors] for one_q_factors in factors_and_proofs['decryption_factors']]
+    trustee.decryption_factors = [[datatypes.LDObject.fromDict(factor, type_hint=factor_type).wrapped_obj for factor in one_q_factors] for one_q_factors in factors_and_proofs['decryption_factors']]
 
     # each proof needs to be deserialized
-    trustee.decryption_proofs = [[datatypes.LDObject.fromDict(proof, type_hint='legacy/EGZKProof').wrapped_obj for proof in one_q_proofs] for one_q_proofs in factors_and_proofs['decryption_proofs']]
+    trustee.decryption_proofs = [[datatypes.LDObject.fromDict(proof, type_hint=proof_type).wrapped_obj for proof in one_q_proofs] for one_q_proofs in factors_and_proofs['decryption_proofs']]
 
     verified = trustee.verify_decryption_proofs()
   except (KeyError, TypeError, ValueError, IndexError, AttributeError) as e:

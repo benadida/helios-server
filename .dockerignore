@@ -28,6 +28,9 @@ deploy-staging.sh
 
 # not needed at runtime
 docs/
+e2e/
+# pre-built ec-crypto.js bundles are committed in the static directories
+helios-ec-crypto/
 selenium/
 reset.sh
 settings_ci.py

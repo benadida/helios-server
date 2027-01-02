@@ -4,12 +4,18 @@
 function verify_ballot(election_raw_json, encrypted_vote_json, status_cb) {
     var overall_result = true;
     try {
-	election = HELIOS.Election.fromJSONString(election_raw_json);
+	var parsed_election = JSON.parse(election_raw_json);
+	var is_ec = !!(parsed_election && parsed_election.curve);
+	if (is_ec && typeof HELIOS_EC === 'undefined') {
+	    throw new Error("Elliptic-curve crypto library failed to load");
+	}
+	var crypto_lib = is_ec ? HELIOS_EC : HELIOS;
+	election = crypto_lib.Election.fromJSONString(election_raw_json);
 	var election_hash = election.get_hash();
 	status_cb("election fingerprint is " + election_hash);
 	
 	// display ballot fingerprint
-	encrypted_vote = HELIOS.EncryptedVote.fromJSONObject(encrypted_vote_json, election);
+	encrypted_vote = crypto_lib.EncryptedVote.fromJSONObject(encrypted_vote_json, election);
 	status_cb("ballot tracker is " + encrypted_vote.get_hash());
 	
       // check the hash

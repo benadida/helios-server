@@ -2,7 +2,7 @@
 
 ## Summary
 
-Moving new elections to elliptic-curve ElGamal does nothing for ballots already cast under the legacy 2048-bit integer-group scheme (`legacy/Election` and `2011/01/Election`). This design protects those voters in two stages, with **no SQL schema migrations**:
+Moving new elections to elliptic-curve ElGamal does nothing for ballots already cast under the legacy 2048-bit integer-group scheme (`legacy/Election`). This design protects those voters in two stages, with **no SQL schema migrations**:
 
 1. **Shipped here — automatic request-time gates:** once a frozen legacy election has been closed for more than 5 days, Helios stops serving both individual ballot ciphertexts and voter identities to **all users (including election administrators)**.
 2. **Next — database hygiene (follow-up):** destroy server-held Helios trustee secret keys on completed elections, clear `CastVote.cast_ip`, and audit `Election.private_key`.
@@ -23,7 +23,7 @@ Two settings in `settings.py` control the post-closure grace window (both defaul
 - `HELIOS_LEGACY_VOTER_IDENTITY_CUTOFF_DAYS`
 
 Both gates apply **only** when:
-- The election uses a legacy integer-group datatype (`legacy/Election` or `2011/01/Election`; `2026/*` EC elections are unaffected).
+- The election uses the legacy integer-group datatype (`legacy/Election`; `2026/*` EC elections are unaffected).
 - The election is frozen (`frozen_at` is set) and closed for at least the configured number of days.
 
 Closure timestamp (`Election._legacy_closed_at`) is strictly monotonic:
@@ -39,7 +39,7 @@ Closure timestamp (`Election._legacy_closed_at`) is strictly monotonic:
   - `election_view.html` replaces the verifier link with a notice; `heliosverifier/verify.html` reports the `403` cleanly instead of hanging.
   - `/ballots/` (trackers only, no ciphertexts) and `/audited-ballots/` (spoiled ballots, not cast votes) stay available.
 - **Voter identities:**
-  - `/voters/` and `/voters/<voter_uuid>` (for both `legacy/Voter` and `2011/01/Voter`) emit only `election_uuid`, `uuid`, and `alias` (if present), dropping `name`, `voter_id_hash`, and `voter_type`.
+  - `/voters/` and `/voters/<voter_uuid>` emit only `election_uuid`, `uuid`, and `alias` (if present), dropping `name`, `voter_id_hash`, and `voter_type`.
   - `/voters/list` and `/voters/download-csv` omit `Actions`, `Login`, `Email Address`, `Name`, login icons, and `Vote Cast At` (CSV); sort by `alias` or `uuid` (never login ID); and restrict `?q=` search to `alias` and `vote_hash`.
   - `/v/<vote_tinyhash>` and `/vh/<vote_hash>` show `alias` or `voter.uuid` instead of `voter.name`.
   - `/log/download-csv` redacts `Voter <type>/<id>` entries; `/helios/stats/user-search` omits closed legacy elections from `elections_as_voter`; bulk `/voters/email` omits the sample voter's `voter_type`.
