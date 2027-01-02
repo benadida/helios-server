@@ -65,9 +65,7 @@ class Election(HeliosModel):
 
   # keep track of the type and version of election, which will help dispatch to the right
   # code, both for crypto and serialization
-  # v3 and prior have a datatype of "legacy/Election"
-  # v3.1 will still use legacy/Election
-  # later versions, at some point will upgrade to "2011/01/Election"
+  # legacy elections have datatype "legacy/Election"; EC elections use "2026/p384/Election" or "2026/p521/Election"
   datatype = models.CharField(max_length=250, null=False, default="legacy/Election")
 
   short_name = models.CharField(max_length=100, unique=True)
@@ -206,10 +204,15 @@ class Election(HeliosModel):
     self._loaded_datatype = self.__dict__.get('datatype') if self.pk is not None else None
 
   def save(self, *args, **kwargs):
-    if self.pk is not None and self._loaded_datatype is not None and self._loaded_datatype != self.datatype:
-      raise ValueError("Election datatype cannot be changed after creation (%r -> %r)" % (self._loaded_datatype, self.datatype))
+    if self.pk is not None and not self._state.adding and 'datatype' in self.__dict__:
+      original = self._loaded_datatype
+      if original is None:
+        original = Election.objects_with_deleted.filter(pk=self.pk).values_list('datatype', flat=True).first()
+      if original is not None and original != self.datatype:
+        raise ValueError("Election datatype cannot be changed after creation (%r -> %r)" % (original, self.datatype))
     super(Election, self).save(*args, **kwargs)
-    self._loaded_datatype = self.datatype
+    if 'datatype' in self.__dict__:
+      self._loaded_datatype = self.__dict__['datatype']
 
   # metadata for the election
   @property
@@ -518,7 +521,7 @@ class Election(HeliosModel):
 
     return (True, None)
 
-  LEGACY_CRYPTO_DATATYPES = ('legacy/Election', '2011/01/Election')
+  LEGACY_CRYPTO_DATATYPES = ('legacy/Election',)
 
   def is_legacy_crypto(self):
     return self.datatype in self.LEGACY_CRYPTO_DATATYPES

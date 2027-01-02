@@ -1216,3 +1216,34 @@ class ECElectionBlackboxTests(TestCase):
       cv = models.CastVote.objects.get(voter__election=el)
       self.assertEqual(cv.vote_hash, crypto_utils.hash_b64(canonical))
 
+  def test_deferred_election_datatype_immutability_and_no_extra_query(self):
+    """Immutability guard still rejects datatype changes on .defer('datatype') / .only('id'),
+    while saving an untouched deferred election does not lazily load datatype."""
+    user = auth_models.User.objects.get(user_id='ben@adida.net', user_type='google')
+    el = models.Election.objects.create(
+      uuid=str(uuid.uuid4()),
+      short_name='ec-defer-immut',
+      name='Deferred Immutability',
+      description='Desc',
+      admin=user,
+      datatype='2026/p384/Election',
+    )
+
+    for qs in (
+      models.Election.objects.defer('datatype'),
+      models.Election.objects.only('id'),
+    ):
+      loaded = qs.get(pk=el.pk)
+      loaded.datatype = 'legacy/Election'
+      with self.assertRaises(ValueError):
+        loaded.save()
+      el.refresh_from_db()
+      self.assertEqual(el.datatype, '2026/p384/Election')
+
+    # Saving an untouched deferred instance must not issue an extra SELECT for datatype
+    deferred = models.Election.objects.only('id', 'name').get(pk=el.pk)
+    deferred.name = 'Updated Name'
+    with self.assertNumQueries(1):
+      deferred.save(update_fields=['name'])
+    self.assertNotIn('datatype', deferred.__dict__)
+

@@ -720,5 +720,20 @@ test('TypeScript EncryptedVote.verifyProofs rejects forged, swapped, overvote, i
       vUuid.election_uuid = 'wrong-election-uuid';
       assert.equal(vUuid.verifyProofs(pk), false);
     }
+
+    // 7. Non-string curve, audit randomness, and decryption factor entries rejected (no String() coercion of arrays)
+    {
+      const badElection = JSON.parse(vec.election_raw_json);
+      badElection.curve = [curve];
+      assert.throws(() => Election.fromJSONObject(badElection));
+
+      const auditVote = JSON.parse(JSON.stringify(vec.vote1_with_randomness));
+      auditVote.answers[0].randomness[0] = [auditVote.answers[0].randomness[0]];
+      assert.throws(() => EncryptedVote.fromJSONObject(auditVote, election));
+
+      const badTrustee = JSON.parse(JSON.stringify(vec.trustees[0]));
+      badTrustee.decryption_factors[0][0] = [badTrustee.decryption_factors[0][0]];
+      assert.throws(() => Trustee.fromJSONObject(badTrustee, curve));
+    }
   }
 });

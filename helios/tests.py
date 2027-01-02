@@ -985,7 +985,7 @@ class DatatypeTests(TestCase):
         self.election.generate_trustee(views.ELGAMAL_PARAMS)
 
     def test_instantiate(self):
-        ld_obj = datatypes.LDObject.instantiate(self.election.get_helios_trustee(), '2011/01/Trustee')
+        ld_obj = datatypes.LDObject.instantiate(self.election.get_helios_trustee(), 'legacy/Trustee')
         foo = ld_obj.serialize()
 
     def test_from_dict(self):
@@ -993,7 +993,7 @@ class DatatypeTests(TestCase):
                 'y' : '1234',
                 'p' : '23434',
                 'g' : '2343243242',
-                'q' : '2343242343434'}, type_hint = 'pkc/elgamal/PublicKey')
+                'q' : '2343242343434'}, type_hint = 'legacy/EGPublicKey')
 
     def test_dictobject_from_dict(self):
         original_dict = {
@@ -5032,9 +5032,9 @@ class LegacyClosedElectionProtectionTests(WebTest):
         self.assertTrue(self.election.ballot_ciphertexts_public()[0])
         self.assertTrue(self.election.voter_identities_public()[0])
 
-        # Scheme scoping: 2011/01 is legacy, 2026/* EC schemes are unaffected
+        # Scheme scoping: legacy/Election is gated, 2026/* EC schemes are unaffected
         self.election.result_released_at = six_days_ago
-        self.election.datatype = '2011/01/Election'
+        self.election.datatype = 'legacy/Election'
         self.assertFalse(self.election.ballot_ciphertexts_public()[0])
         self.assertFalse(self.election.voter_identities_public()[0])
 
@@ -5301,25 +5301,6 @@ class LegacyClosedElectionProtectionTests(WebTest):
         )
         self.assertTrue(draft.voter_identities_public()[0])
         self.assertTrue(draft.ballot_ciphertexts_public()[0])
-
-    def test_2011_01_election_http_redaction(self):
-        # L4: HTTP-level check for 2011/01/Election voter redaction
-        models.Election.objects.filter(pk=self.election.pk).update(
-            datatype='2011/01/Election',
-            result_released_at=datetime.datetime.utcnow() - datetime.timedelta(days=10),
-        )
-
-        voters_resp = self.client.get(f"/helios/elections/{self.election.uuid}/voters/")
-        self.assertStatusCode(voters_resp, 200)
-        for v in voters_resp.json():
-            self.assertEqual(set(v.keys()), {'election_uuid', 'uuid', 'a'})
-
-        one_resp = self.client.get(f"/helios/elections/{self.election.uuid}/voters/{self.voter_a.uuid}")
-        self.assertStatusCode(one_resp, 200)
-        self.assertEqual(set(one_resp.json().keys()), {'election_uuid', 'uuid', 'a'})
-
-        last_resp = self.client.get(f"/helios/elections/{self.election.uuid}/ballots/{self.voter_a.uuid}/last")
-        self.assertStatusCode(last_resp, 403)
 
 
 class LegacyFixtureDefaultProtectionTests(TestCase):

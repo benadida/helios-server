@@ -124,7 +124,10 @@ export class Election {
   }
 
   static fromJSONObject(d: Record<string, unknown>): Election {
-    const spec = getCurve(String(d.curve));
+    if (typeof d.curve !== 'string') {
+      throw new Error('Election curve must be a string');
+    }
+    const spec = getCurve(d.curve);
     const el = new Election();
     el.curve = spec.name;
     el.uuid = String(d.uuid);
@@ -327,7 +330,12 @@ export class EncryptedAnswer {
         seen.add(idx);
         validatedAnswer.push(idx);
       }
-      ea.randomness = d.randomness.map((r) => ECScalar.decode(curve, String(r)));
+      ea.randomness = d.randomness.map((r) => {
+        if (typeof r !== 'string') {
+          throw new Error('EncryptedAnswer randomness entries must be strings');
+        }
+        return ECScalar.decode(curve, r);
+      });
       ea.answer = validatedAnswer;
     }
     return ea;
@@ -533,7 +541,14 @@ export class Trustee {
     const pk = ECPublicKey.fromJSONObject(d.public_key, curve);
     const pok = ECDLogProof.fromJSONObject(d.pok, curve);
     const factors = Array.isArray(d.decryption_factors)
-      ? (d.decryption_factors as unknown[][]).map((q) => q.map((f) => ECPoint.decode(curve, String(f))))
+      ? (d.decryption_factors as unknown[][]).map((q) =>
+          q.map((f) => {
+            if (typeof f !== 'string') {
+              throw new Error('Trustee decryption factor entries must be strings');
+            }
+            return ECPoint.decode(curve, f);
+          })
+        )
       : null;
     const proofs = Array.isArray(d.decryption_proofs)
       ? (d.decryption_proofs as unknown[][]).map((q) => q.map((p) => ECZKProof.fromJSONObject(p, curve)))
